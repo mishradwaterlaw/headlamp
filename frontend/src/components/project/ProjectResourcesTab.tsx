@@ -16,6 +16,7 @@
 
 import { Icon } from '@iconify/react';
 import { Box, Typography } from '@mui/material';
+import { Theme } from '@mui/material/styles';
 import React, { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import DaemonSet from '../../lib/k8s/daemonSet';
@@ -39,6 +40,16 @@ import { PodLogViewer } from '../pod/Details';
 import { getStatus, KubeObjectStatus } from '../resourceMap/nodes/KubeObjectStatus';
 import { getResourcesHealth } from './projectUtils';
 import { ResourceCategoriesList } from './ResourceCategoriesList';
+
+/**
+ * Health text for a resource whose kind has no text of its own below, or that is not
+ * unhealthy by it, so that the text matches the status icon next to it.
+ */
+const STATUS_HEALTH_TEXT: Record<KubeObjectStatus, string> = {
+  success: 'Healthy',
+  warning: 'Degraded',
+  error: 'Failed',
+};
 
 export const useResourceCategoriesList = (resources: KubeObject[]) => {
   return React.useMemo(() => {
@@ -80,6 +91,19 @@ interface ProjectResourcesTabProps {
   setSelectedCategoryName: (name: string) => void;
 }
 
+export const resourcePaneStyles = (theme: Theme) => ({
+  flexGrow: 1,
+  padding: theme.spacing(1),
+  overflowY: 'auto',
+  borderLeft: '1px solid',
+  borderColor: theme.palette.divider,
+  [theme.breakpoints.down('md')]: {
+    borderLeft: 0,
+    borderTop: '1px solid',
+    flexShrink: 0,
+  },
+});
+
 export function ProjectResourcesTab({
   projectResources,
   showClusterColumn,
@@ -105,17 +129,20 @@ export function ProjectResourcesTab({
     () => [
       {
         id: 'kind',
-        accessorFn: item => item.kind,
+        accessorFn: item => item?.kind,
         header: t('Kind'),
         gridTemplate: 'min-content',
       },
       {
         id: 'name',
-        accessorFn: item => item.metadata.uid + item.metadata.name,
+        accessorFn: item => (item?.metadata?.uid ?? '') + (item?.metadata?.name ?? ''),
         header: t('Name'),
         Cell: ({ row }) => {
           const resource = row.original;
-          return <Link kubeObject={resource}>{resource.metadata?.name}</Link>;
+          if (!resource?.metadata?.name) {
+            return null;
+          }
+          return <Link kubeObject={resource}>{resource.metadata.name}</Link>;
         },
       },
       {
@@ -150,14 +177,14 @@ export function ProjectResourcesTab({
             if (phase === 'Failed' || phase === 'CrashLoopBackOff') return 'Failed';
             if (phase === 'Pending' || !ready) return 'Pending';
           }
-          return 'Healthy';
+          return STATUS_HEALTH_TEXT[getStatus(resource)];
         },
         header: t('Health'),
         Cell: ({ row }) => {
           const resource = row.original;
           const kind = resource.kind;
-          let healthText = 'Healthy';
           const status = getStatus(resource);
+          let healthText = STATUS_HEALTH_TEXT[status];
 
           if (kind === 'Deployment') {
             const deployment = resource as Deployment;
@@ -219,13 +246,13 @@ export function ProjectResourcesTab({
       },
       {
         id: 'namespace',
-        accessorFn: item => item.metadata.namespace || 'default',
+        accessorFn: item => item?.metadata?.namespace || 'default',
         header: t('Namespace'),
         gridTemplate: 'min-content',
       },
       {
         id: 'cluster',
-        accessorFn: item => item.cluster,
+        accessorFn: item => item?.cluster,
         header: t('Cluster'),
         gridTemplate: 'min-content',
       },
@@ -289,7 +316,7 @@ export function ProjectResourcesTab({
       },
       {
         id: 'age',
-        accessorFn: item => item.metadata.creationTimestamp,
+        accessorFn: item => item?.metadata?.creationTimestamp,
         header: t('Age'),
         gridTemplate: 'min-content',
         Cell: ({ row }) => {
@@ -311,9 +338,12 @@ export function ProjectResourcesTab({
         id: 'actions',
         header: t('Actions'),
         gridTemplate: 'min-content',
-        accessorFn: item => item.metadata.uid,
+        accessorFn: item => item?.metadata?.uid,
         Cell: ({ row }) => {
           const resource = row.original;
+          if (!resource?.metadata?.name) {
+            return null;
+          }
           const kind = resource.kind;
           const isScalable = resource.isScalable;
           const isPod = kind === 'Pod';
@@ -330,10 +360,10 @@ export function ProjectResourcesTab({
                       description={t('Show Logs')}
                       icon="mdi:file-document-box-outline"
                       onClick={() => {
-                        const id = 'logs-' + resource.metadata.uid;
+                        const id = 'logs-' + (resource.metadata?.uid ?? '');
                         Activity.launch({
                           id,
-                          title: t('Logs: {{ itemName }}', { itemName: resource.metadata.name }),
+                          title: t('Logs: {{ itemName }}', { itemName: resource.metadata?.name }),
                           cluster: resource.cluster,
                           icon: (
                             <Icon icon="mdi:file-document-box-outline" width="100%" height="100%" />
@@ -356,10 +386,10 @@ export function ProjectResourcesTab({
                       description={t('Terminal / Exec')}
                       icon="mdi:console"
                       onClick={() => {
-                        const id = 'terminal-' + resource.metadata.uid;
+                        const id = 'terminal-' + (resource.metadata?.uid ?? '');
                         Activity.launch({
                           id,
-                          title: resource.metadata.name,
+                          title: resource.metadata?.name,
                           cluster: resource.cluster,
                           icon: <Icon icon="mdi:console" width="100%" height="100%" />,
                           location: 'full',
@@ -389,14 +419,18 @@ export function ProjectResourcesTab({
   return (
     <>
       <Box
+        data-testid="project-resource-grid"
         sx={theme => ({
           display: 'flex',
           border: '1px solid',
           borderColor: theme.palette.divider,
           borderTop: 0,
           flexGrow: 1,
-          minHeight: 0,
+          minHeight: '18.75rem',
           flexBasis: 0,
+          [theme.breakpoints.down('md')]: {
+            flexDirection: 'column',
+          },
         })}
       >
         <ResourceCategoriesList
@@ -404,15 +438,7 @@ export function ProjectResourcesTab({
           selectedCategoryName={selectedCategoryName}
           onCategoryClick={setSelectedCategoryName}
         />
-        <Box
-          sx={theme => ({
-            flexGrow: 1,
-            p: 1,
-            overflowY: 'auto',
-            borderLeft: '1px solid',
-            borderColor: theme.palette.divider,
-          })}
-        >
+        <Box sx={resourcePaneStyles}>
           {selectedCategory && (
             <Box>
               {selectedResources.length === 0 ? (

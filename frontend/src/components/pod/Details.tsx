@@ -31,6 +31,7 @@ import { useTranslation } from 'react-i18next';
 import { useLocation, useParams } from 'react-router-dom';
 import { getDefaultContainer, resolveContainerName } from '../../helpers/podContainer';
 import { KubeContainerStatus } from '../../lib/k8s/cluster';
+import type { PodResourceRequirements } from '../../lib/k8s/pod';
 import Pod from '../../lib/k8s/pod';
 import { localeDate } from '../../lib/util';
 import { DefaultHeaderAction } from '../../redux/actionButtonsSlice';
@@ -57,16 +58,88 @@ import SectionBox from '../common/SectionBox';
 import SimpleTable from '../common/SimpleTable';
 import Terminal from '../common/Terminal';
 import LightTooltip from '../common/Tooltip/TooltipLight';
+import { PodDiagnosticsSection } from '../diagnostics/Diagnostics';
 import { useLocalStorageState } from '../globalSearch/useLocalStorageState';
 import { colorizePrettifiedLog } from './jsonHandling';
 import { makePodStatusLabel } from './List';
 import { PodDebugAction } from './PodDebugAction';
+import PodResourceClaimsSection from './PodResourceClaimsSection';
 
 const PaddedFormControlLabel = styled(FormControlLabel)(({ theme }) => ({
   margin: 0,
   paddingTop: theme.spacing(2),
   paddingRight: theme.spacing(1),
 }));
+
+/** One Pod-level resource row, with an empty quantity when that side is unset. */
+export interface PodResourceRow {
+  /** Kubernetes resource name, such as `cpu`, `memory`, or `hugepages-2Mi`. */
+  name: string;
+  /** Pod-level request quantity, or an empty string when unset. */
+  request: string;
+  /** Pod-level limit quantity, or an empty string when unset. */
+  limit: string;
+}
+
+/**
+ * Converts optional Pod-level requests and limits into table rows.
+ * @param resources - The Pod's optional aggregate resource requirements. When omitted or
+ * empty, the result has no rows.
+ * @returns An alphabetically sorted union of request and limit keys. Each row contains
+ * `name`, `request`, and `limit`; a quantity absent on either side is an empty string.
+ */
+export function getPodResourceRows(resources?: PodResourceRequirements): PodResourceRow[] {
+  const names = [
+    ...new Set([
+      ...Object.keys(resources?.requests ?? {}),
+      ...Object.keys(resources?.limits ?? {}),
+    ]),
+  ];
+
+  return names.sort().map(name => ({
+    name,
+    request: resources?.requests?.[name] ?? '',
+    limit: resources?.limits?.[name] ?? '',
+  }));
+}
+
+/**
+ * Shows aggregate Pod-level resource requirements.
+ * @param props - Component properties.
+ * @param props.resources - Optional Pod-level requests and limits, distinct from the
+ * requirements of individual containers.
+ * @returns The resources section, or null when no requirements are set.
+ */
+export function PodResourcesSection({ resources }: { resources?: PodResourceRequirements }) {
+  const { t } = useTranslation(['glossary', 'translation']);
+  const rows = getPodResourceRows(resources);
+
+  if (rows.length === 0) {
+    return null;
+  }
+
+  return (
+    <SectionBox title={t('glossary|Pod Resources')}>
+      <SimpleTable
+        data={rows}
+        columns={[
+          {
+            label: t('translation|Resource'),
+            getter: row => row.name,
+          },
+          {
+            label: t('translation|Requests'),
+            getter: row => row.request,
+          },
+          {
+            label: t('translation|Limits'),
+            getter: row => row.limit,
+          },
+        ]}
+      />
+    </SectionBox>
+  );
+}
 
 interface PodLogViewerProps extends Omit<LogViewerProps, 'logs'> {
   item: Pod;
@@ -91,17 +164,21 @@ export function PodLogViewer(props: PodLogViewerProps) {
   const [formatJsonValues, setFormatJsonValues] = React.useState<boolean>(false);
   const [hasJsonLogs, setHasJsonLogs] = React.useState<boolean>(false);
   const [lines, setLines] = React.useState<number>(100);
+  // Time window in seconds. 0 means all time (no limit).
+  const [sinceSeconds, setSinceSeconds] = React.useState<number>(0);
   const [logs, setLogs] = React.useState<{ logs: string[]; lastLineShown: number }>({
     logs: [],
     lastLineShown: -1,
   });
   const [showReconnectButton, setShowReconnectButton] = React.useState(false);
-  const [cancelLogsStream, setCancelLogsStream] = React.useState<(() => void) | null>(null);
+  // Cleanup of the active log stream (cancels the stream and its pending debounced update),
+  // shared by the log effect and Reconnect.
+  const cancelLogsStreamRef = React.useRef<(() => void) | null>(null);
   const xtermRef = React.useRef<XTerminal | null>(null);
   const { t } = useTranslation();
   const [selectedSeverities, setSelectedSeverities] = useLocalStorageState<LogSeverity[]>(
     'headlamp.logs.severityFilter',
-    [...ALL_SEVERITIES]
+    ALL_SEVERITIES
   );
   const selectedSeveritiesRef = React.useRef(selectedSeverities);
 
@@ -185,7 +262,32 @@ export function PodLogViewer(props: PodLogViewerProps) {
     }
   }
 
-  const debouncedSetState = _.debounce(setLogsDebounced, 500, options);
+  // Starts a log stream and returns a cleanup that cancels the stream together with
+  // its debounced callback, so a queued batch cannot be applied after the stream is gone.
+  function startLogsStream() {
+    const debounced = _.debounce(setLogsDebounced, 500, options);
+    const cancelStream = item.getLogs(container, debounced, {
+      tailLines: lines,
+      sinceSeconds: sinceSeconds || undefined,
+      showPrevious,
+      showTimestamps,
+      follow,
+      prettifyLogs,
+      formatJsonValues,
+      /**
+       * When the connection is lost, show the reconnect button.
+       * This will stop the current log stream.
+       */
+      onReconnectStop: () => {
+        setShowReconnectButton(true);
+      },
+    });
+    return () => {
+      cancelStream?.();
+      debounced.cancel();
+    };
+  }
+
   React.useEffect(() => {
     const next = getDefaultContainer(item);
     if (next && !container) {
@@ -196,47 +298,46 @@ export function PodLogViewer(props: PodLogViewerProps) {
 
   React.useEffect(
     () => {
-      let callback: any = null;
-
       if (props.open) {
         xtermRef.current?.clear();
         setLogs({ logs: [], lastLineShown: -1 });
         setHasJsonLogs(false);
 
-        callback = item.getLogs(container, debouncedSetState, {
-          tailLines: lines,
-          showPrevious,
-          showTimestamps,
-          follow,
-          prettifyLogs,
-          formatJsonValues,
-          /**
-           * When the connection is lost, show the reconnect button.
-           * This will stop the current log stream.
-           */
-          onReconnectStop: () => {
-            setShowReconnectButton(true);
-          },
-        });
+        cancelLogsStreamRef.current = startLogsStream();
       }
 
       return function cleanup() {
-        if (callback) {
-          callback();
-        }
+        cancelLogsStreamRef.current?.();
+        cancelLogsStreamRef.current = null;
       };
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [container, lines, open, showPrevious, showTimestamps, follow, prettifyLogs, formatJsonValues]
+    [
+      container,
+      lines,
+      sinceSeconds,
+      open,
+      showPrevious,
+      showTimestamps,
+      follow,
+      prettifyLogs,
+      formatJsonValues,
+    ]
   );
 
   function handleContainerChange(event: any) {
     setContainer(event.target.value);
     setHasJsonLogs(false);
+    // The new container may never have restarted, so don't carry "Previous" over to it
+    setShowPrevious(false);
   }
 
   function handleLinesChange(event: any) {
     setLines(event.target.value);
+  }
+
+  function handleSinceChange(event: any) {
+    setSinceSeconds(event.target.value);
   }
 
   function handlePreviousChange() {
@@ -244,9 +345,13 @@ export function PodLogViewer(props: PodLogViewerProps) {
   }
 
   function hasContainerRestarted() {
-    const cont = item?.status?.containerStatuses?.find(
-      (c: KubeContainerStatus) => c.name === container
-    );
+    // The container picker also lists init and ephemeral containers, so look in every status list
+    const statuses: KubeContainerStatus[] = [
+      ...(item?.status?.containerStatuses ?? []),
+      ...(item?.status?.initContainerStatuses ?? []),
+      ...(item?.status?.ephemeralContainerStatuses ?? []),
+    ];
+    const cont = statuses.find(c => c.name === container);
     if (!cont) {
       return false;
     }
@@ -276,29 +381,10 @@ export function PodLogViewer(props: PodLogViewerProps) {
    */
   function handleReconnect() {
     // If there's an existing log stream, cancel it
-    if (cancelLogsStream) {
-      cancelLogsStream();
-    }
+    cancelLogsStreamRef.current?.();
 
     // Start a new log stream
-    const newCancelLogsStream = item.getLogs(container, debouncedSetState, {
-      tailLines: lines,
-      showPrevious,
-      showTimestamps,
-      follow,
-      prettifyLogs,
-      formatJsonValues,
-      /**
-       * When the connection is lost, show the reconnect button.
-       * This will stop the current log stream.
-       */
-      onReconnectStop: () => {
-        setShowReconnectButton(true);
-      },
-    });
-
-    // Set the cancelLogsStream function to the new one
-    setCancelLogsStream(() => newCancelLogsStream);
+    cancelLogsStreamRef.current = startLogsStream();
 
     // Hide the reconnect button
     setShowReconnectButton(false);
@@ -372,7 +458,25 @@ export function PodLogViewer(props: PodLogViewerProps) {
                 {i}
               </MenuItem>
             ))}
-            <MenuItem value={-1}>All</MenuItem>
+            <MenuItem value={-1}>{t('translation|All')}</MenuItem>
+          </Select>
+        </FormControl>,
+        <FormControl sx={{ minWidth: '8rem' }}>
+          <InputLabel shrink id="container-since-chooser-label">
+            {t('translation|Since')}
+          </InputLabel>
+          <Select
+            labelId="container-since-chooser-label"
+            id="container-since-chooser"
+            value={sinceSeconds}
+            onChange={handleSinceChange}
+          >
+            <MenuItem value={0}>{t('translation|All time')}</MenuItem>
+            <MenuItem value={300}>{t('translation|Last 5 minutes')}</MenuItem>
+            <MenuItem value={900}>{t('translation|Last 15 minutes')}</MenuItem>
+            <MenuItem value={3600}>{t('translation|Last hour')}</MenuItem>
+            <MenuItem value={21600}>{t('translation|Last 6 hours')}</MenuItem>
+            <MenuItem value={86400}>{t('translation|Last 24 hours')}</MenuItem>
           </Select>
         </FormControl>,
         <LightTooltip
@@ -587,7 +691,7 @@ export default function PodDetails(props: PodDetailsProps) {
   const [podItem, setPodItem] = React.useState<Pod | null>(null);
 
   const launchLogs = React.useCallback(
-    (item: Pod) => {
+    (item: Pod, container?: string) => {
       Activity.launch({
         id: 'logs-' + item.metadata.uid,
         title: t('Logs: {{ itemName }}', { itemName: item.metadata.name }),
@@ -600,7 +704,7 @@ export default function PodDetails(props: PodDetailsProps) {
             open
             item={item}
             onClose={() => {}}
-            initialContainer={autoLaunchContainer}
+            initialContainer={container ?? autoLaunchContainer}
           />
         ),
       });
@@ -775,6 +879,24 @@ export default function PodDetails(props: PodDetailsProps) {
           hide: !item.spec.priorityClassName,
         },
         {
+          name: t('Pod Group'),
+          value: item.spec.schedulingGroup?.podGroupName ? (
+            <Link
+              routeName="PodGroup"
+              params={{
+                namespace: item.metadata.namespace,
+                name: item.spec.schedulingGroup.podGroupName,
+              }}
+              activeCluster={item.cluster}
+            >
+              {item.spec.schedulingGroup.podGroupName}
+            </Link>
+          ) : (
+            ''
+          ),
+          hide: !item.spec.schedulingGroup?.podGroupName,
+        },
+        {
           name: t('Runtime Class'),
           value: item.spec.runtimeClassName,
           hide: !item.spec.runtimeClassName,
@@ -890,8 +1012,18 @@ export default function PodDetails(props: PodDetailsProps) {
         ]
       }
       extraInfo={item => prepareExtraInfo(item)}
-      extraSections={item =>
+      extraSections={(item, context) =>
         item && [
+          {
+            id: 'headlamp.pod-diagnostics',
+            section: (
+              <PodDiagnosticsSection
+                pod={item}
+                events={context.events}
+                onViewLogs={container => launchLogs(item, container)}
+              />
+            ),
+          },
           {
             id: 'headlamp.pod-tolerations',
             section: <TolerationsSection tolerations={item?.spec?.tolerations || []} />,
@@ -900,13 +1032,29 @@ export default function PodDetails(props: PodDetailsProps) {
             id: 'headlamp.pod-conditions',
             section: <ConditionsSection resource={item?.jsonData} />,
           },
+          ...(getPodResourceRows(item.spec.resources).length > 0
+            ? [
+                {
+                  id: 'headlamp.pod-resources',
+                  section: <PodResourcesSection resources={item.spec.resources} />,
+                },
+              ]
+            : []),
           {
             id: 'headlamp.pod-containers',
             section: <ContainersSection resource={item} />,
           },
+          ...(item.resourceClaims.length > 0
+            ? [
+                {
+                  id: 'headlamp.pod-resource-claims',
+                  section: <PodResourceClaimsSection pod={item} />,
+                },
+              ]
+            : []),
           {
             id: 'headlamp.pod-volumes',
-            section: <VolumeSection resource={item?.jsonData} />,
+            section: <VolumeSection resource={item?.jsonData} cluster={item?.cluster} />,
           },
         ]
       }

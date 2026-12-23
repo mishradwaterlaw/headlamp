@@ -26,7 +26,6 @@ import * as MuiMaterial from '@mui/material';
 import * as MuiMaterialStyles from '@mui/material/styles';
 import { styled } from '@mui/system';
 import * as Lodash from 'lodash';
-import * as MonacoEditor from 'monaco-editor';
 import * as Notistack from 'notistack';
 import * as React from 'react';
 import * as ReactJSX from 'react/jsx-runtime';
@@ -39,6 +38,7 @@ import { Activity } from '../components/activity/Activity';
 import { runCommand } from '../components/App/runCommand';
 import { applyBackendThemeConfig, ensureValidThemeName } from '../components/App/themeSlice';
 import * as CommonComponents from '../components/common';
+import * as ResourceMap from '../components/resourceMap';
 import { addBackstageAuthHeaders } from '../helpers/addBackstageAuthHeaders';
 import { getAppUrl } from '../helpers/getAppUrl';
 import { isElectron } from '../helpers/isElectron';
@@ -51,22 +51,97 @@ import * as Router from '../lib/router';
 import * as Utils from '../lib/util';
 import { eventAction, HeadlampEventType } from '../redux/headlampEventSlice';
 import store from '../redux/stores/store';
+import { PluginSettingsAPI } from '../settings/pluginSettings';
 import * as stateless from '../stateless/index';
+import { withClusterPreOpenPlugin } from './clusterPreOpen';
+import { getClusterProxyArgValues, isTrustedClusterProxyPlugin } from './clusterProxy';
+import {
+  createPluginRunCommand,
+  findCommandCapability,
+  getPluginClusterRegistrationArgValues,
+  PluginCommandCapability,
+  preparePluginCommandCapabilities,
+} from './commandCapabilities';
+import {
+  filterDisabledDevelopmentPlugins,
+  getDormantDevelopmentPluginSettings,
+} from './developmentPlugins';
+import { fetchPluginResource } from './fetchPluginResource';
+import { captureGitHubOAuthBridge, getPluginGitHubOAuthArgValues } from './githubOAuth';
 import { Headlamp, Plugin } from './lib';
 import { changePluginLanguage, initializePluginI18n } from './pluginI18n';
-import { useTranslation } from './pluginI18n';
+import { getPluginTranslation, useTranslation } from './pluginI18n';
 import { PluginInfo } from './pluginsSlice';
 import Registry, * as registryToExport from './registry';
-import { getInfoForRunningPlugins, identifyPackages, runPlugin, runPluginProps } from './runPlugin';
+import { getInfoForRunningPlugins, identifyPackages, runPlugin } from './runPlugin';
+import { createPluginSecureStorage, getPluginSecureStorageNamespace } from './secureStorage';
 
-window.pluginLib = {
+const pluginInitializationFailures = new WeakMap<object, string>();
+const pluginRegistrationOwners = new Map<string, { plugin: Plugin; packageName: string }>();
+let registeringPackage: string | undefined;
+const registerPlugin = Headlamp.registerPlugin;
+
+function registerPluginWithOwner(pluginId: string, plugin: Plugin) {
+  if (registeringPackage !== undefined) {
+    pluginRegistrationOwners.set(pluginId, { plugin, packageName: registeringPackage });
+  } else {
+    pluginRegistrationOwners.delete(pluginId);
+  }
+  registerPlugin(pluginId, plugin);
+}
+
+Headlamp.registerPlugin = registerPluginWithOwner;
+window.registerPlugin = registerPluginWithOwner;
+
+function withPluginRegistrationOwner<T>(packageName: string | undefined, action: () => T): T {
+  const previous = registeringPackage;
+  registeringPackage = packageName;
+  try {
+    // An async initializer can overlap with another package's initializer. Only
+    // synchronous registration can safely use the current package as its owner.
+    return action();
+  } finally {
+    registeringPackage = previous;
+  }
+}
+
+function withPluginInitializationOwner<T>(packageName: string | undefined, action: () => T): T {
+  return withPluginRegistrationOwner(packageName, () => {
+    if (packageName === undefined) return action();
+
+    // The hook owner must not remain active across an async initializer either.
+    let result!: T;
+    withClusterPreOpenPlugin(packageName, () => {
+      result = action();
+    });
+    return result;
+  });
+}
+
+function recordPluginInitializationFailure(error: unknown, pluginName: string): unknown {
+  if ((typeof error === 'object' && error !== null) || typeof error === 'function') {
+    pluginInitializationFailures.set(error as object, pluginName);
+    return error;
+  }
+  const failure = new Error(String(error));
+  pluginInitializationFailures.set(failure, pluginName);
+  return failure;
+}
+
+/** Returns the plugin package whose initialization produced error, when known. */
+export function getPluginInitializationFailure(error: unknown): string | undefined {
+  return (typeof error === 'object' && error !== null) || typeof error === 'function'
+    ? pluginInitializationFailures.get(error as object)
+    : undefined;
+}
+
+const pluginLib = {
   ApiProxy,
   ReactMonacoEditor: {
     ...ReactMonacoEditor,
     // required for compatibility with plugins built with webpack
     __esModule: true,
   },
-  MonacoEditor,
   K8s,
   Crd: {
     ...Crd,
@@ -74,6 +149,7 @@ window.pluginLib = {
     __esModule: true,
   },
   CommonComponents,
+  ResourceMap,
   MuiMaterial: {
     ...MuiMaterial,
     styles: MuiMaterialStyles,
@@ -101,10 +177,24 @@ window.pluginLib = {
   Headlamp,
   Plugin,
   useTranslation,
+  getPluginTranslation,
   ...registryToExport,
   Activity,
   stateless,
+  Settings: PluginSettingsAPI,
 };
+Object.defineProperty(pluginLib, 'registerClusterProviderPreOpen', {
+  configurable: false,
+  enumerable: true,
+  value: registryToExport.registerClusterProviderPreOpen,
+  writable: false,
+});
+Object.defineProperty(window, 'pluginLib', {
+  configurable: false,
+  enumerable: true,
+  value: pluginLib,
+  writable: false,
+});
 
 // backwards compat.
 window.pluginLib.MuiCore = window.pluginLib.MuiMaterial;
@@ -113,23 +203,95 @@ window.pluginLib.MuiCore = window.pluginLib.MuiMaterial;
 // @todo: Should all the plugin objects be in a single window.Headlamp object?
 window.plugins = {};
 
+const PLUGIN_STARTUP_TIMEOUT_MS = 30000;
+
+function remainingStartupTime(deadline: number): number {
+  return Math.max(0, deadline - Date.now());
+}
+
+export async function beforePluginStartupDeadline<T>(
+  promise: Promise<T>,
+  deadline: number
+): Promise<T> {
+  const remaining = remainingStartupTime(deadline);
+  if (remaining === 0) {
+    throw new Error('Plugin startup timed out');
+  }
+
+  let timeout: ReturnType<typeof setTimeout>;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timeout = setTimeout(() => reject(new Error('Plugin startup timed out')), remaining);
+  });
+
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timeout));
+}
+
+// Plugins built with headlamp-plugin get `monaco-editor` from `pluginLib.MonacoEditor`.
+// Match the property being read, on pluginLib or an alias of it, rather than the name
+// alone: unminified plugins can have local variables named MonacoEditor.
+const MONACO_EDITOR_PROPERTY = /\.\s*MonacoEditor\b|\[\s*(['"`])MonacoEditor\1\s*\]/;
+
+/**
+ * Loads monaco-editor into `pluginLib.MonacoEditor` when a plugin about to run reads it.
+ *
+ * Headlamp's own editors load Monaco separately, so this keeps the large module
+ * out of startup unless a plugin needs it.
+ *
+ * @param sources Source code of the plugins about to run.
+ * @param deadline Time by which plugin startup must finish.
+ */
+export async function loadMonacoEditorForPlugins(sources: string[], deadline: number) {
+  if (
+    window.pluginLib.MonacoEditor ||
+    !sources.some(source => MONACO_EDITOR_PROPERTY.test(source))
+  ) {
+    return;
+  }
+
+  // Give up after half the remaining startup time, so other plugins can still
+  // finish loading if Monaco stalls.
+  const monacoDeadline = Date.now() + remainingStartupTime(deadline) / 2;
+
+  try {
+    window.pluginLib.MonacoEditor = await beforePluginStartupDeadline(
+      import('monaco-editor'),
+      monacoDeadline
+    );
+  } catch (error) {
+    console.error('Failed to load monaco-editor for plugins:', error);
+  }
+}
+
+export function isPluginDevelopmentMode(
+  electronDevelopment: boolean | undefined,
+  rendererEnvironment: string | undefined
+): boolean {
+  return electronDevelopment ?? rendererEnvironment === 'development';
+}
+
 /**
  * Load external, then local plugins. Then initialize() them in order with a Registry.
+ * Downloaded bundles must use their captured registration owner, not their arbitrary registration ID.
  */
-export async function initializePlugins() {
-  // Initialize every plugin in the order they were loaded.
-  return new Promise(resolve => {
-    for (const pluginName of Object.keys(window.plugins)) {
-      const plugin = window.plugins[pluginName];
-      try {
-        // @todo: what should happen if this fails?
-        plugin.initialize(new Registry());
-      } catch (e) {
-        console.error(`Plugin initialize() error in ${pluginName}:`, e);
-      }
+export async function initializePlugins(trustRegistrationIds = true) {
+  const errors: unknown[] = [];
+  for (const pluginName of Object.keys(window.plugins)) {
+    const plugin = window.plugins[pluginName];
+    const registration = pluginRegistrationOwners.get(pluginName);
+    const packageName =
+      registration && registration.plugin === plugin
+        ? registration.packageName
+        : trustRegistrationIds
+        ? pluginName
+        : undefined;
+    try {
+      await withPluginInitializationOwner(packageName, () => plugin.initialize(new Registry()));
+    } catch (e) {
+      console.error(`Plugin initialize() error in ${pluginName}:`, e);
+      errors.push(packageName ? recordPluginInitializationFailure(e, packageName) : e);
     }
-    resolve(undefined);
-  });
+  }
+  if (errors.length > 0) throw errors[0];
 }
 
 /**
@@ -282,8 +444,9 @@ export function applyPluginPriority(plugins: PluginInfo[]): PluginInfo[] {
 /**
  * Updates settings packages based on what the backend provides.
  *
- * - For new plugins (not in settings), includes them with isEnabled=true
- * - For existing plugins (in settings), preserves their isEnabled preference
+ * - Newly discovered shipped plugins use an explicit false enabledByDefault value
+ * - Development and user-installed plugins remain enabled when first discovered
+ * - Existing settings always win, including entries automatically persisted by earlier releases
  * - Returns only plugins that exist in the backend list (automatically removing any that are gone)
  * - Treats plugins with the same name but different types as separate entries
  * - Each plugin is identified by name + type combination
@@ -303,8 +466,9 @@ export function updateSettingsPackages(
 
   const pluginsChanged =
     backendPlugins.length !== settingsPlugins.length ||
-    backendPlugins.map(p => getPluginKey(p) + p.version).join('') !==
-      settingsPlugins.map(p => getPluginKey(p) + p.version).join('');
+    settingsPlugins.some(plugin => plugin.isDevelopmentModeBlocked) ||
+    backendPlugins.map(p => getPluginKey(p) + p.version + JSON.stringify(p.headlamp)).join('') !==
+      settingsPlugins.map(p => getPluginKey(p) + p.version + JSON.stringify(p.headlamp)).join('');
 
   if (!pluginsChanged) {
     return settingsPlugins;
@@ -315,40 +479,24 @@ export function updateSettingsPackages(
     const index = settingsPlugins.findIndex(x => x.name === plugin.name && x.type === plugin.type);
 
     if (index === -1) {
-      // It's a new one settings doesn't know about, enable it by default
       return {
         ...plugin,
-        isEnabled: true,
+        isEnabled:
+          (plugin.type ?? 'shipped') !== 'shipped' || plugin.headlamp?.enabledByDefault !== false,
       };
     }
 
+    const settingsPlugin = { ...settingsPlugins[index] };
+    delete settingsPlugin.isDevelopmentModeBlocked;
+    delete settingsPlugin.headlamp;
+
     // Merge settings with backend info, preserving user's isEnabled preference
     return {
-      ...settingsPlugins[index],
+      ...settingsPlugin,
       ...plugin,
-      isEnabled: settingsPlugins[index].isEnabled,
+      isEnabled: settingsPlugin.isEnabled,
     };
   });
-}
-
-/**
- * Runs a plugin with the given info.
- *
- * This is not a closure, so it doens't have access to the variables
- *  in the scope of the function that called it.
- */
-function runPluginInner(info: runPluginProps) {
-  // We avoid destructuring here in case that is overridden by a plugin.
-  const source = info[0];
-  const packageName = info[1];
-  const packageVersion = info[2];
-  const handleError = info[3];
-  const PrivateFunction = info[4];
-  const args = info[5];
-  const values = info[6];
-  const privateRunPlugin = info[7];
-
-  privateRunPlugin(source, packageName, packageVersion, handleError, PrivateFunction, args, values);
 }
 
 const PLUGIN_LOADING_ERROR = HeadlampEventType.PLUGIN_LOADING_ERROR;
@@ -378,39 +526,45 @@ function handlePluginRunError(error: unknown, packageName: string, packageVersio
 
 /**
  * Retry with exponential backoff starting at 50ms, doubling each time and capped at 1000ms.
- * Retries continue until the total accumulated wait reaches 30 seconds.
+ * Retries and response consumption continue only until the absolute deadline.
  *
  * @param url The URL to fetch.
- * @param maxTotalWaitMs Maximum total wait time across retries (default 30000ms).
+ * @param headers Headers to send with the request.
+ * @param consume Reads and transforms the response before the deadline.
+ * @param deadline Absolute timestamp after which no more attempts are made.
  * @param baseDelayMs Initial delay before first retry (default 50ms).
  * @param maxDelayMs Maximum delay per retry (default 1000ms).
- * @returns A promise that resolves to the response of the fetch request.
+ * @returns A promise that resolves to the consumed response.
  */
-async function fetchWithRetry(
+async function fetchWithRetry<T>(
   url: string,
   headers: HeadersInit,
-  maxTotalWaitMs = 30000,
+  consume: (response: Response) => Promise<T>,
+  deadline: number,
   baseDelayMs = 50,
   maxDelayMs = 1000
-): Promise<Response> {
+): Promise<T> {
   let attempt = 0;
-  let totalSlept = 0;
   let lastErr: unknown;
-
-  while (totalSlept < maxTotalWaitMs) {
+  while (Date.now() < deadline) {
     try {
-      const resp = await fetch(url, { headers: new Headers(headers) });
-      if (!resp.ok) throw new Error(`HTTP error: ${resp.status}`);
-      return resp;
+      return await fetchPluginResource(
+        url,
+        headers,
+        async response => {
+          if (!response.ok) throw new Error(`HTTP error: ${response.status}`);
+          return consume(response);
+        },
+        deadline - Date.now()
+      );
     } catch (err) {
       lastErr = err;
-      const remaining = maxTotalWaitMs - totalSlept;
+      const remaining = deadline - Date.now();
       if (remaining <= 0) break;
 
       const wait = Math.min(baseDelayMs * Math.pow(2, attempt), maxDelayMs, remaining);
       attempt++;
       await new Promise(res => setTimeout(res, wait));
-      totalSlept += wait;
     }
   }
 
@@ -419,10 +573,10 @@ async function fetchWithRetry(
 
 /**
  * Get the list of plugins,
- *   download all the plugin source,
  *   download all the plugin package.json files,
  *   apply priority-based filtering (dev > user > shipped),
  *   filter incompatible plugins and respect enable/disable settings,
+ *   download only selected plugin sources,
  *   execute only the highest priority enabled version of each plugin,
  *   initialize() plugins that register.
  *
@@ -436,6 +590,7 @@ export async function fetchAndExecutePlugins(
   onSettingsChange: (plugins: PluginInfo[]) => void,
   onIncompatible: (plugins: Record<string, PluginInfo>) => void
 ) {
+  const deadline = Date.now() + PLUGIN_STARTUP_TIMEOUT_MS;
   const permissionSecretsPromise = permissionSecretsFromApp();
 
   const headers = addBackstageAuthHeaders();
@@ -444,60 +599,100 @@ export async function fetchAndExecutePlugins(
   interface PluginMetadata {
     path: string;
     type: 'development' | 'user' | 'shipped';
+    source: 'development' | 'user' | 'shipped';
     name: string;
   }
 
-  const pluginMetadataList = (await fetchWithRetry(`${getAppUrl()}plugins`, headers).then(resp =>
-    resp.json()
-  )) as PluginMetadata[];
+  const discoveredPluginMetadata = await fetchWithRetry<PluginMetadata[]>(
+    `${getAppUrl()}plugins`,
+    headers,
+    response => response.json(),
+    deadline
+  );
+  const availablePluginMetadata = await filterDisabledDevelopmentPlugins(discoveredPluginMetadata);
+  const disabledPluginSettings = isElectron()
+    ? settingsPackages.filter(
+        plugin =>
+          plugin.isEnabled === false &&
+          availablePluginMetadata.some(
+            metadata => metadata.name === plugin.folderName && metadata.type === plugin.type
+          )
+      )
+    : [];
+  const pluginMetadataList = availablePluginMetadata.filter(
+    metadata =>
+      !disabledPluginSettings.some(
+        plugin => plugin.folderName === metadata.name && plugin.type === metadata.type
+      )
+  );
+  const dormantDevelopmentPluginSettings = getDormantDevelopmentPluginSettings(
+    discoveredPluginMetadata,
+    availablePluginMetadata,
+    settingsPackages
+  );
+  const dormantPluginSettings = [
+    ...dormantDevelopmentPluginSettings,
+    ...disabledPluginSettings.map(plugin => {
+      const availablePlugin = { ...plugin };
+      delete availablePlugin.isDevelopmentModeBlocked;
+      return { ...availablePlugin, isLoaded: false, overriddenBy: undefined };
+    }),
+  ];
 
-  // Extract paths for fetching plugin files
+  // Read metadata first so disabled, incompatible, and overridden plugins never
+  // make a required source request.
   const pluginPaths = pluginMetadataList.map(metadata => metadata.path);
 
-  const sourcesPromise = Promise.all(
-    pluginPaths.map(path =>
-      fetch(`${getAppUrl()}${path}/main.js`, { headers: new Headers(headers) }).then(resp =>
-        resp.text()
+  const packageInfosPromise = Promise.all<PluginInfo>(
+    pluginPaths.map((path, index) =>
+      fetchPluginResource(
+        `${getAppUrl()}${path}/package.json`,
+        headers,
+        async response => {
+          if (!response.ok) {
+            if (response.status !== 404) {
+              return Promise.reject(response);
+            } else {
+              console.warn(
+                'Missing package.json. ' +
+                  `Please upgrade the plugin ${path}` +
+                  ' by running "headlamp-plugin extract" again.' +
+                  ' Please use headlamp-plugin >= 0.8.0'
+              );
+              return {
+                name: path.split('/').slice(-1)[0],
+                version: '0.0.0',
+                author: 'unknown',
+                description: '',
+                type: pluginMetadataList[index].type,
+                source: pluginMetadataList[index].source,
+                folderName: pluginMetadataList[index].name,
+              };
+            }
+          }
+          return response.json().then(json => ({
+            ...json,
+            type: pluginMetadataList[index].type,
+            source: pluginMetadataList[index].source,
+            folderName: pluginMetadataList[index].name,
+          }));
+        },
+        remainingStartupTime(deadline)
       )
     )
   );
 
-  const packageInfosPromise = await Promise.all<PluginInfo>(
-    pluginPaths.map((path, index) =>
-      fetch(`${getAppUrl()}${path}/package.json`, { headers: new Headers(headers) }).then(resp => {
-        if (!resp.ok) {
-          if (resp.status !== 404) {
-            return Promise.reject(resp);
-          }
-          {
-            console.warn(
-              'Missing package.json. ' +
-                `Please upgrade the plugin ${path}` +
-                ' by running "headlamp-plugin extract" again.' +
-                ' Please use headlamp-plugin >= 0.8.0'
-            );
-            return {
-              name: path.split('/').slice(-1)[0],
-              version: '0.0.0',
-              author: 'unknown',
-              description: '',
-              type: pluginMetadataList[index].type,
-              folderName: pluginMetadataList[index].name,
-            };
-          }
-        }
-        return resp.json().then(json => ({
-          ...json,
-          type: pluginMetadataList[index].type,
-          folderName: pluginMetadataList[index].name,
-        }));
-      })
+  const packageInfos = await packageInfosPromise;
+  const permissionSecrets = await beforePluginStartupDeadline(permissionSecretsPromise, deadline);
+  const commandPermissionSecrets = Object.fromEntries(
+    Object.entries(permissionSecrets).filter((entry): entry is [string, number] =>
+      Number.isFinite(entry[1])
     )
   );
-
-  const sources = await sourcesPromise;
-  const packageInfos = await packageInfosPromise;
-  const permissionSecrets = await permissionSecretsPromise;
+  const clusterProxyCapability =
+    typeof permissionSecrets.startClusterProxy === 'string'
+      ? permissionSecrets.startClusterProxy
+      : undefined;
 
   // Update settings to include all plugin versions (by name + type)
   let updatedSettingsPackages = updateSettingsPackages(packageInfos, settingsPackages);
@@ -506,7 +701,7 @@ export async function fetchAndExecutePlugins(
   updatedSettingsPackages = applyPluginPriority(updatedSettingsPackages);
 
   // Notify settings of changes
-  onSettingsChange(updatedSettingsPackages);
+  onSettingsChange([...updatedSettingsPackages, ...dormantPluginSettings]);
 
   // Can set this to a semver version range like '>=0.8.0-alpha.3'.
   // '' means all versions.
@@ -535,7 +730,7 @@ export async function fetchAndExecutePlugins(
   }
 
   // Update settings with compatibility info
-  onSettingsChange(updatedSettingsPackages);
+  onSettingsChange([...updatedSettingsPackages, ...dormantPluginSettings]);
 
   // Filter to only execute plugins that should be loaded
   // A plugin is executed if:
@@ -566,42 +761,87 @@ export async function fetchAndExecutePlugins(
     packageInfos.findIndex(p => p.name === plugin.name && p.type === plugin.type)
   );
 
-  const sourcesToExecute = indicesToExecute.map(index => sources[index]);
+  const sourcesToExecute = await Promise.all(
+    indicesToExecute.map(index =>
+      fetchPluginResource(
+        `${getAppUrl()}${pluginPaths[index]}/main.js`,
+        headers,
+        response => {
+          if (!response.ok) return Promise.reject(response);
+          return response.text();
+        },
+        remainingStartupTime(deadline)
+      ).catch(error => {
+        throw recordPluginInitializationFailure(error, packageInfos[index].name);
+      })
+    )
+  );
   const pluginPathsToExecute = indicesToExecute.map(index => pluginPaths[index]);
   const packageInfosToExecute = indicesToExecute.map(index => packageInfos[index]);
+  const secureStorageBridge = window?.desktopApi?.secureStorage;
+  const secureStorageNamespaces = packageInfosToExecute.map(getPluginSecureStorageNamespace);
+  const secureStorageCapabilities: Record<string, string> = secureStorageBridge
+    ? await beforePluginStartupDeadline(
+        secureStorageBridge.register(
+          secureStorageNamespaces.filter((namespace): namespace is string => Boolean(namespace))
+        ),
+        deadline
+      )
+    : {};
+  const commandCapabilitiesBridge = window?.desktopApi?.commandCapabilities;
+  const commandCapabilities: PluginCommandCapability[] = await beforePluginStartupDeadline(
+    preparePluginCommandCapabilities(
+      commandCapabilitiesBridge,
+      packageInfosToExecute,
+      pluginPathsToExecute,
+      sourcesToExecute
+    ),
+    deadline
+  );
 
   // Save references to the pluginRunCommand and desktopApiSend/Receive.
   // Plugins can use without worrying about modified global window.desktopApi.
   // This is to prevent plugins from snooping on the permission secrets.
   const pluginDesktopApiSend = window?.desktopApi?.send;
   const pluginDesktopApiReceive = window?.desktopApi?.receive;
+  const pluginRegisterCluster = window?.desktopApi?.registerCluster;
+  const pluginGitHubOAuthBridge = captureGitHubOAuthBridge(window?.desktopApi?.githubOAuth);
+  const pluginStartClusterProxy = window?.desktopApi?.startClusterProxy;
   const internalRunCommand = runCommand;
   const PrivateFunction = Function;
   const internalRunPlugin = runPlugin;
   const isDevelopmentMode = process.env.NODE_ENV === 'development';
+  const isElectronDevelopmentMode = isPluginDevelopmentMode(
+    window?.desktopApi?.isDevelopment,
+    process.env.NODE_ENV
+  );
   const consoleError = console.error;
 
-  const pluginsLoaded = updatedSettingsPackages
-    .filter(plugin => plugin.isLoaded)
-    .map(plugin => ({
-      name: plugin.name,
-      version: plugin.version,
-      isEnabled: plugin.isEnabled,
-      type: plugin.type,
-    }));
-
+  const executionErrors: unknown[] = [];
+  const failedPackages = new Set<string>();
+  const recordExecutionFailure = (error: unknown, packageName: string) => {
+    failedPackages.add(packageName);
+    executionErrors.push(recordPluginInitializationFailure(error, packageName));
+  };
   const infoForRunningPlugins = sourcesToExecute
     .map((source, index) => {
-      return getInfoForRunningPlugins({
+      const info = getInfoForRunningPlugins({
         source,
         pluginPath: pluginPathsToExecute[index],
         packageName: packageInfosToExecute[index].name,
         packageVersion: packageInfosToExecute[index].version || '',
-        permissionSecrets,
-        handleError: handlePluginRunError,
+        permissionSecrets: commandPermissionSecrets,
+        handleError: (error, packageName, packageVersion) => {
+          recordExecutionFailure(error, packageName);
+          handlePluginRunError(error, packageName, packageVersion);
+        },
         getAllowedPermissions: (pluginName, pluginPath, secrets): Record<string, number> => {
           const secretsToReturn: Record<string, number> = {};
           const isPackage = identifyPackages(pluginPath, pluginName, isDevelopmentMode);
+          if (isPackage['az-auth']) {
+            secretsToReturn['runCmd-scriptjs-az-auth/azure-api.js'] =
+              +secrets['runCmd-scriptjs-az-auth/azure-api.js'];
+          }
           if (isPackage['@headlamp-k8s/minikube']) {
             secretsToReturn['runCmd-minikube'] = secrets['runCmd-minikube'];
             if (isDevelopmentMode) {
@@ -622,59 +862,79 @@ export async function fetchAndExecutePlugins(
           return secretsToReturn;
         },
         getArgValues: (pluginName, pluginPath, allowedPermissions) => {
-          // allowedPermissions is the return value of getAllowedPermissions
+          const argumentNames: string[] = [];
+          const argumentValues: unknown[] = [];
           const isPackage = identifyPackages(pluginPath, pluginName, isDevelopmentMode);
-          if (isPackage['@headlamp-k8s/minikube']) {
-            // We construct a pluginRunCommand that has private
-            //  - permission secrets
-            //  - stored desktopApiSend and desktopApiReceive functions that can't be modified
-            function pluginRunCommand(
-              command: 'minikube' | 'az' | 'scriptjs',
-              args: string[],
-              options: {}
-            ): ReturnType<typeof internalRunCommand> {
-              return internalRunCommand(
-                command,
-                args,
-                options,
-                allowedPermissions,
-                pluginDesktopApiSend,
-                pluginDesktopApiReceive
-              );
-            }
-            return [
-              ['pluginRunCommand', 'pluginPath'],
-              [pluginRunCommand, pluginPath],
-            ];
+          const packageInfo = packageInfosToExecute[index];
+          const isTrustedAksDesktop =
+            packageInfo.type === packageInfo.source &&
+            isTrustedClusterProxyPlugin(
+              isPackage['aks-desktop'],
+              packageInfo.source,
+              isElectronDevelopmentMode
+            );
+          const commandCapability = findCommandCapability(
+            commandCapabilities,
+            packageInfosToExecute[index]
+          );
+          const productRunCommand = createPluginRunCommand(
+            commandCapability,
+            internalRunCommand,
+            allowedPermissions,
+            pluginDesktopApiSend,
+            pluginDesktopApiReceive
+          );
+          if (productRunCommand) {
+            argumentNames.push('pluginRunCommand', 'pluginPath');
+            argumentValues.push(productRunCommand, pluginPath);
           }
 
-          if (isPackage['@headlamp-k8s/ai-assistant']) {
-            function pluginRunCommand(
-              command: 'gh' | 'az',
-              args: string[],
-              options: {}
-            ): ReturnType<typeof internalRunCommand> {
-              return internalRunCommand(
-                command,
-                args,
-                options,
-                allowedPermissions,
-                pluginDesktopApiSend,
-                pluginDesktopApiReceive
-              );
-            }
-            return [
-              ['pluginRunCommand', 'pluginPath'],
-              [pluginRunCommand, pluginPath],
-            ];
+          if (isPackage['aks-desktop']) {
+            const [proxyArgs, proxyValues] = getClusterProxyArgValues(
+              isTrustedAksDesktop,
+              pluginStartClusterProxy,
+              clusterProxyCapability
+            );
+            argumentNames.push(...proxyArgs);
+            argumentValues.push(...proxyValues);
+          }
+          const [registrationArgs, registrationValues] = getPluginClusterRegistrationArgValues(
+            commandCapabilities,
+            packageInfosToExecute[index],
+            pluginRegisterCluster
+          );
+          argumentNames.push(...registrationArgs);
+          argumentValues.push(...registrationValues);
+          const [gitHubOAuthArgs, gitHubOAuthValues] = getPluginGitHubOAuthArgValues(
+            commandCapabilities,
+            packageInfosToExecute[index],
+            pluginGitHubOAuthBridge
+          );
+          argumentNames.push(...gitHubOAuthArgs);
+          argumentValues.push(...gitHubOAuthValues);
+          const storageNamespace = secureStorageNamespaces[index];
+          const storageCapability = storageNamespace
+            ? secureStorageCapabilities[storageNamespace]
+            : undefined;
+          if (storageCapability && secureStorageBridge) {
+            argumentNames.push('pluginSecureStorage');
+            argumentValues.push(createPluginSecureStorage(storageCapability, secureStorageBridge));
           }
 
-          return [[], []];
+          return [argumentNames, argumentValues];
         },
         PrivateFunction,
         internalRunPlugin,
         consoleError,
       });
+      if (!info) {
+        const packageName = packageInfosToExecute[index].name;
+        recordExecutionFailure(
+          new Error(`Failed to initialize plugin ${packageName}`),
+          packageName
+        );
+      }
+      return info;
     })
     .filter(info => info !== undefined);
 
@@ -687,29 +947,56 @@ export async function fetchAndExecutePlugins(
     return 0;
   });
 
-  infoForRunningPlugins.forEach(runPluginInner);
+  await loadMonacoEditorForPlugins(sourcesToExecute, deadline);
+  infoForRunningPlugins.forEach(info => {
+    withPluginInitializationOwner(info[1], () =>
+      info[7](info[0], info[1], info[2], info[3], info[4], info[5], info[6])
+    );
+  });
 
   // Initialize plugin i18n after plugins are loaded
-  await initializePluginsI18n(packageInfos, pluginPaths);
+  await initializePluginsI18n(packageInfos, pluginPaths, deadline);
 
-  await afterPluginsRun(pluginsLoaded);
+  const pluginsLoaded = updatedSettingsPackages
+    .filter(plugin => plugin.isLoaded && plugin.isCompatible && !failedPackages.has(plugin.name))
+    .map(plugin => ({
+      name: plugin.name,
+      version: plugin.version,
+      isEnabled: plugin.isEnabled,
+      type: plugin.type,
+    }));
+  await beforePluginStartupDeadline(afterPluginsRun(pluginsLoaded), deadline);
+  if (executionErrors.length > 0) throw executionErrors[0];
 }
 
 /**
- * Initialize i18n for all plugins that have i18n configuration
+ * Initialize i18n for all plugins that have i18n configuration.
+ *
+ * @param packageInfos Metadata for the plugins being loaded.
+ * @param pluginPaths Resource directories corresponding to `packageInfos`.
+ * @param deadline Time by which plugin initialization must finish.
+ * @returns A promise that resolves after every plugin is initialized.
  */
-async function initializePluginsI18n(packageInfos: PluginInfo[], pluginPaths: string[]) {
+async function initializePluginsI18n(
+  packageInfos: PluginInfo[],
+  pluginPaths: string[],
+  deadline: number
+) {
+  // Set up language change synchronization before loading, so plugins that
+  // finish early still follow a switch made while later ones load.
+  i18next.on('languageChanged', language => {
+    changePluginLanguage(language);
+  });
+
   for (let i = 0; i < packageInfos.length; i++) {
     const packageInfo = packageInfos[i];
     const pluginPath = pluginPaths[i];
 
-    await initializePluginI18n(packageInfo.name, packageInfo, pluginPath);
+    await beforePluginStartupDeadline(
+      initializePluginI18n(packageInfo.name, packageInfo, pluginPath),
+      deadline
+    );
   }
-
-  // Set up language change synchronization
-  i18next.on('languageChanged', language => {
-    changePluginLanguage(language);
-  });
 }
 
 /**
@@ -723,7 +1010,7 @@ async function afterPluginsRun(
     isEnabled: boolean | undefined;
   }[]
 ) {
-  await initializePlugins();
+  await initializePlugins(false);
 
   store.dispatch(
     eventAction({
@@ -757,11 +1044,11 @@ async function afterPluginsRun(
  *
  * @returns promise with permissions secrets like { 'runCmd-minikube': 1235555 }
  */
-export async function permissionSecretsFromApp(): Promise<Record<string, number>> {
+export async function permissionSecretsFromApp(): Promise<Record<string, unknown>> {
   const { desktopApi } = window;
   if (desktopApi) {
     return new Promise(resolve => {
-      desktopApi.receive('plugin-permission-secrets', (secrets: Record<string, number>) => {
+      desktopApi.receive('plugin-permission-secrets', (secrets: Record<string, unknown>) => {
         resolve(secrets);
       });
       desktopApi.send('request-plugin-permission-secrets');

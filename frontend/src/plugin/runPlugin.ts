@@ -50,6 +50,26 @@ export type runPluginProps = [
   consoleError: typeof console.error
 ];
 
+// Capture the intrinsics before any plugin runs. Spread syntax in either
+// `new PrivateFunction(...args, source)` or `executePlugin(...values)` would look
+// up the array iterator at use time. An earlier plugin can replace that iterator
+// to rewrite a later plugin's formal parameters or observe its private values.
+// Reflect.construct and Reflect.apply consume indexed array-like objects without
+// invoking their iterators. Object.create builds that argument list without an
+// inherited prototype. These captured references cannot be replaced by a plugin
+// after module initialization.
+const privateApply = Reflect.apply;
+const privateConstruct = Reflect.construct;
+const privateCreate = Object.create;
+const privateAtob = atob;
+const privateBtoa = btoa;
+const privateJsonParse = JSON.parse;
+const privateJsonStringify = JSON.stringify;
+const privateStringCharCodeAt = String.prototype.charCodeAt;
+const privateStringLastIndexOf = String.prototype.lastIndexOf;
+const privateStringRepeat = String.prototype.repeat;
+const privateStringSlice = String.prototype.slice;
+
 /**
  * Prepares the information needed to run a plugin with the `runPlugin` function.
  *
@@ -128,6 +148,65 @@ export function getInfoForRunningPlugins({
 }
 
 /**
+ * Adjusts inline source maps for code that will be executed via `new Function()`.
+ *
+ * When using `new Function(args, body)`, the browser wraps the code in a function declaration,
+ * adding 2 extra lines (function header and closing brace). This causes source map line numbers
+ * to be off by 2. We fix this by prepending semicolons to the mappings field - each semicolon
+ * represents an empty generated line, effectively shifting all mappings down.
+ */
+export function adjustSourceMapOffsetForFunction(jsSource: string) {
+  try {
+    const marker = '//# sourceMappingURL=data:application/json;charset=utf-8;base64,';
+    const markerIndex = privateApply(privateStringLastIndexOf, jsSource, [marker]);
+
+    if (markerIndex === -1) {
+      return jsSource;
+    }
+
+    const base64Start = markerIndex + marker.length;
+    const sourceMapTail = privateApply(privateStringSlice, jsSource, [base64Start]);
+    let base64Length = sourceMapTail.length;
+    for (let index = 0; index < sourceMapTail.length; index += 1) {
+      const charCode = privateApply(privateStringCharCodeAt, sourceMapTail, [index]);
+      if (
+        charCode === 9 ||
+        charCode === 10 ||
+        charCode === 11 ||
+        charCode === 12 ||
+        charCode === 13 ||
+        charCode === 32
+      ) {
+        base64Length = index;
+        break;
+      }
+    }
+    const base64Data = privateApply(privateStringSlice, sourceMapTail, [0, base64Length]);
+
+    const sourceMap = privateJsonParse(privateAtob(base64Data));
+
+    if (typeof sourceMap.mappings !== 'string') {
+      return jsSource;
+    }
+
+    const wrapperLineCount = 2;
+    sourceMap.mappings =
+      privateApply(privateStringRepeat, ';', [wrapperLineCount]) + sourceMap.mappings;
+
+    const newBase64 = privateBtoa(privateJsonStringify(sourceMap));
+    const newSourceMapComment = `//# sourceMappingURL=data:application/json;charset=utf-8;base64,${newBase64}`;
+
+    const before = privateApply(privateStringSlice, jsSource, [0, markerIndex]);
+    const after = privateApply(privateStringSlice, jsSource, [base64Start + base64Data.length]);
+
+    return before + newSourceMapComment + after;
+  } catch (error) {
+    console.error('Failed to adjust source map offset', error);
+    return jsSource;
+  }
+}
+
+/**
  * Runs a plugin by executing the source code in the global scope.
  *
  * This provides a way to pass private variables to individual plugins.
@@ -151,19 +230,18 @@ export function runPlugin(
   args: string[],
   values: unknown[]
 ): void {
-  // We use PrivateFunction here instead of global Function so people can't
-  //   override Function and snoop on it.
-  const executePlugin = new PrivateFunction(...args, source);
+  const constructorArgs = privateCreate(null) as Record<number, string> & { length: number };
+  constructorArgs.length = args.length + 1;
+  for (let index = 0; index < args.length; index += 1) {
+    constructorArgs[index] = args[index];
+  }
+  constructorArgs[args.length] = adjustSourceMapOffsetForFunction(source);
 
   try {
-    // This executes in the global scope,
-    //   so the plugin can't access variables in this scope.
-    // Meaning, it can NOT access "permissionSecrets".
-    // Each plugin gets its own "pluginPermissionSecrets" which contains only the secrets
-    //   that it is allowed to access.
-    executePlugin(...values);
-  } catch (e) {
-    handleError(e, packageName, packageVersion);
+    const executePlugin = privateConstruct(PrivateFunction, constructorArgs) as Function;
+    privateApply(executePlugin, undefined, values);
+  } catch (error) {
+    handleError(error, packageName, packageVersion);
   }
 }
 
@@ -191,6 +269,9 @@ export function identifyPackages(
     .replace(/user-plugins[\\/]/, 'user-plugins/');
 
   // For artifacthub installed packages, the package name is the folder name.
+  // The ArtifactHub installer converts hyphens to underscores in folder names,
+  // so 'headlamp_ai-assistant' (hyphen) and 'headlamp_ai_assistant' (underscore)
+  // must both be recognised.
   const pluginPaths: Record<string, string[]> = {
     '@headlamp-k8s/minikube': [
       'plugins/headlamp_minikube',
@@ -207,6 +288,18 @@ export function identifyPackages(
       'plugins/headlamp_ai-assistantprerelease',
       'user-plugins/headlamp_ai-assistantprerelease',
       'static-plugins/headlamp_ai-assistantprerelease',
+      // Underscore variants: ArtifactHub installer converts hyphens to underscores
+      'plugins/headlamp_ai_assistant',
+      'user-plugins/headlamp_ai_assistant',
+      'static-plugins/headlamp_ai_assistant',
+      'plugins/headlamp_ai_assistantprerelease',
+      'user-plugins/headlamp_ai_assistantprerelease',
+      'static-plugins/headlamp_ai_assistantprerelease',
+    ],
+    'aks-desktop': [
+      'plugins/aks-desktop',
+      'static-plugins/aks-desktop',
+      'user-plugins/aks-desktop',
     ],
   };
 
@@ -224,6 +317,7 @@ export function identifyPackages(
       '@headlamp-k8s/ai-assistant',
       '@headlamp-k8s/ai-assistantprerelease',
     ],
+    'aks-desktop': ['aks-desktop'],
   };
   const isPackage: Record<string, boolean> = {};
   for (const key in pluginPaths) {

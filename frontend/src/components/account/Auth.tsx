@@ -25,15 +25,17 @@ import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
 import React from 'react';
 import { Trans, useTranslation } from 'react-i18next';
-import { generatePath, useHistory, useLocation } from 'react-router-dom';
+import { useHistory, useLocation } from 'react-router-dom';
 import { setToken } from '../../lib/auth';
-import { getCluster, getClusterPrefixedPath } from '../../lib/cluster';
+import { formatClusterPathParam, getCluster, getClusterPrefixedPath } from '../../lib/cluster';
 import { useClustersConf } from '../../lib/k8s';
 import { testAuth } from '../../lib/k8s/api/v1/clusterApi';
 import { ApiError } from '../../lib/k8s/api/v2/ApiError';
+import { generateClusterPath } from '../../lib/router/createRouteURL';
 import { ClusterDialog } from '../cluster/Chooser';
 import { DialogTitle } from '../common/Dialog';
 import HeadlampLink from '../common/Link';
+import PasswordForm from '../common/PasswordForm';
 
 export default function AuthToken() {
   const history = useHistory();
@@ -52,9 +54,10 @@ export default function AuthToken() {
           history.replace(location.state.from);
         } else {
           history.replace(
-            generatePath(getClusterPrefixedPath(), {
-              cluster: getCluster() as string,
-            })
+            generateClusterPath(
+              getClusterPrefixedPath(),
+              formatClusterPathParam([getCluster() as string])
+            )
           );
         }
       } else {
@@ -117,9 +120,8 @@ export function PureAuthToken({
 }: PureAuthTokenProps) {
   const { t } = useTranslation();
   const cluster = getCluster();
-  const focusedRef = React.useCallback((node: HTMLDivElement) => {
+  const inputRef = React.useCallback((node: HTMLInputElement | null) => {
     if (node !== null) {
-      // node.setAttribute('tabindex', '-1');
       node.focus();
     }
   }, []);
@@ -136,18 +138,20 @@ export function PureAuthToken({
           <DialogContentText>
             <Trans t={t}>Please paste your authentication token.</Trans>
           </DialogContentText>
-          <TextField
-            margin="dense"
-            id="token"
-            label={t('ID token')}
-            type="password"
-            size="small"
-            variant="outlined"
-            value={token}
-            onChange={onChangeToken}
-            fullWidth
-            ref={focusedRef}
-          />
+          <PasswordForm>
+            <TextField
+              margin="dense"
+              id="token"
+              label={t('ID token')}
+              type="password"
+              size="small"
+              variant="outlined"
+              value={token}
+              onChange={onChangeToken}
+              fullWidth
+              inputRef={inputRef}
+            />
+          </PasswordForm>
         </DialogContent>
         <DialogActions>
           <Box ml={2}>
@@ -157,6 +161,7 @@ export function PureAuthToken({
                 <Link
                   style={{ cursor: 'pointer', marginLeft: '0.4rem' }}
                   target="_blank"
+                  rel="noopener noreferrer"
                   href="https://headlamp.dev/docs/latest/installation/#create-a-service-account-token"
                 >
                   service account token

@@ -10,7 +10,7 @@ on:
         required: true
         type: string
       containerTags:
-        description: 'Container tags (separated by a comma)'
+        description: 'Optional non-release aliases for stable builds (comma-separated). Leave blank to build without pushing.'
         type: string
 
 permissions:
@@ -21,70 +21,72 @@ env:
   IMAGE_NAME: headlamp-k8s/headlamp
 jobs:
   push_to_registry:
-    name: Test building container image
+    if: github.repository == 'kubernetes-sigs/headlamp'
+    name: Build and sign versioned image
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       packages: write # needed for publishing the container image
+      id-token: write # needed for cosign keyless signing via GitHub OIDC
     steps:
     - name: Check out the repo
-      uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: ./.github/actions/setup-releaser
     - name: Set up QEMU
-      uses: docker/setup-qemu-action@49b3bc8e6bdd4a60e6116a5414239cba5943d3cf # v3.2.0
+      uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
     - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@988b5a0280414f521da01fcc63a27aeeb4b104db # v3.6.1
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
     - name: Figure out the tag based on event trigger
       env:
         TRIGGER: ${{ github.event_name }}
+        INPUT_BUILD_TAG: ${{ github.event.inputs.buildTag }}
+        INPUT_CONTAINER_TAGS: ${{ github.event.inputs.containerTags }}
       run: |
-        CONTAINER_TAGS=${{ github.event.inputs.containerTags }}
-        if [ "$TRIGGER" == "workflow_dispatch" ]; then
-          echo "TRIGGERED_BY_WORKFLOW_DISPATCH with build tag ${{ github.event.inputs.buildTag }}"
-          BUILD_TAG=${{ github.event.inputs.buildTag }}
-          if [ -z $CONTAINER_TAGS ]; then
-            CONTAINER_TAGS=$BUILD_TAG
-          fi
-        else
-          # on push to a tag, use the latest tag starting with v and latest as the build tag
-          BUILD_TAG="$(git tag --list --sort=version:refname 'v*' | tail -1)"
-          if [ -z $CONTAINER_TAGS ]; then
-            CONTAINER_TAGS="$BUILD_TAG,latest"
-          fi
-        fi
+        node tools/releaser/dist/workflows/distribution.js container-tags
 
-        # Join all tags with the image name
-        TAGS=""
-        for TAG in $(echo $CONTAINER_TAGS|tr ',' ' ') ; do \
-          TAGS=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${TAG},${TAGS}
-        done
-
-        # Remove trailing comma
-        TAGS=$(echo $TAGS | sed s/,$//g)
-
-        echo "BUILD_TAG=$BUILD_TAG" >> $GITHUB_ENV
-        echo "CONTAINER_TAGS=$TAGS" >> $GITHUB_ENV
     - name: Print finalised tags
       run: |
         echo "BUILD_TAG=${{ env.BUILD_TAG }}"
         echo "CONTAINER_TAGS=${{ env.CONTAINER_TAGS }}"
     - name: checkout to build branch
       run: |
-        git fetch --tags --force origin
-        git checkout ${{ env.BUILD_TAG }}
+        node tools/releaser/dist/workflows/distribution.js checkout
+
     - name: Log in to the Container registry
-      uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2.2.0
+      if: env.CONTAINER_TAGS != ''
+      uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
       with:
         registry: ${{ env.REGISTRY }}
         username: ${{ github.actor }}
         password: ${{ secrets.GHCR_IMAGES }}
     - name: Build and push Docker image
-      uses: docker/build-push-action@0a97817b6ade9f46837855d676c4cca3a2471fc9 # v4.2.1
+      id: build
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
       with:
         context: .
-        push: true
+        build-args: |
+          HEADLAMP_SOURCE_COMMIT=${{ env.HEADLAMP_SOURCE_COMMIT }}
+        push: ${{ env.CONTAINER_TAGS != '' }}
         pull: true
         platforms: linux/amd64,linux/arm64,linux/s390x,linux/ppc64le
         tags: ${{ env.CONTAINER_TAGS }}
-        labels: ${{ steps.meta.outputs.labels }}
         provenance: true
         cache-from: type=gha
         cache-to: type=gha,mode=max
+    # Only sign images built by a release tag push. Manual (workflow_dispatch)
+    # runs can be launched from a tag while building any buildTag, so they must
+    # not produce an image that passes the documented verification.
+    - name: Install Cosign
+      if: github.event_name == 'push' && github.ref_type == 'tag'
+      uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+    - name: Check Cosign install
+      if: github.event_name == 'push' && github.ref_type == 'tag'
+      run: cosign version
+    - name: Sign the container image with cosign (keyless)
+      if: github.event_name == 'push' && github.ref_type == 'tag'
+      env:
+        DIGEST: ${{ steps.build.outputs.digest }}
+      run: |
+        cosign sign --yes "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${DIGEST}"
+
+    # The queued Docker extension workflow promotes this digest only after publication.

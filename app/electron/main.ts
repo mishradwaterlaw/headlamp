@@ -14,53 +14,80 @@
  * limitations under the License.
  */
 
-import { ChildProcessWithoutNullStreams, exec, execSync, spawn } from 'child_process';
-import { randomBytes } from 'crypto';
-import dotenv from 'dotenv';
 import {
-  app,
-  BrowserWindow,
-  dialog,
-  ipcMain,
-  Menu,
-  MenuItem,
-  MessageBoxOptions,
-  screen,
-  shell,
-} from 'electron';
+  addToPath,
+  defaultKubeConfigsDir,
+  defaultPluginsDir,
+  defaultUserPluginsDir,
+  getPluginBinDirectories,
+  isExistingDirectory,
+  isPathWithinDirectory,
+  setAppConfigDirName,
+  setExtraFileDownloadsEnabled,
+  setInstallationIntegrityEnabled,
+  setLocalhostDownloadsEnabledForTesting,
+  setPluginDataPath,
+} from '@headlamp-k8s/pluginctl/plugin-management';
+import { ChildProcessWithoutNullStreams, execFileSync, spawn } from 'child_process';
+import dotenv from 'dotenv';
+import { app, BrowserWindow, dialog, ipcMain, Menu, MenuItem, screen, shell } from 'electron';
 import { IpcMainEvent, MenuItemConstructorOptions } from 'electron/main';
-import find_process from 'find-process';
 import * as fsPromises from 'fs/promises';
 import * as net from 'net';
-import fs from 'node:fs';
-import { userInfo } from 'node:os';
-import { promisify } from 'node:util';
 import { platform } from 'os';
 import path from 'path';
 import url from 'url';
 import yargs from 'yargs';
 import { hideBin } from 'yargs/helpers';
-import { setupCustomCAs, setupSystemCAs } from './certificates';
+import {
+  loadBuildManifest,
+  productPluginCommandPolicies,
+  readProductMetadata,
+  resolveBuildManifestPath,
+} from '../scripts/build-manifest';
+import { readMacOSAppId } from '../scripts/product-metadata';
+import {
+  observeInternalBackendReady,
+  resolveBackendToken,
+  waitForExternalBackend,
+} from './backendToken';
+import { createCertificateSetup } from './certificates';
+import { setupClusterRegistrationHandler } from './cluster-registration';
+import { setupDevelopmentPluginsHandlers } from './developmentPlugins';
+import { cleanupGitHubOAuth, setupGitHubOAuth } from './githubOAuth';
+import { startWindowsVMDetection, waitForWindowsVMDetection } from './hardwareAcceleration';
 import i18n from './i18next.config';
+import {
+  getLegalDocumentsResourcePath,
+  loadLegalDocuments,
+  readLegalDocument,
+} from './legal-documents';
+import { runListPluginsCommand } from './list-plugins';
+import {
+  type BackendPolicyCommandLine,
+  loadManagedPolicy,
+  logPolicyDiagnostics,
+  spawnBackendWithManagedPolicy,
+} from './managedPolicy';
 import MCPClient from './mcp/MCPClient';
+import { AppMenu, menusToTemplate } from './menu';
 import { filterUserOwnedPids } from './ownedProcesses';
+import { PluginManagerEventListeners } from './pluginManagerIpc';
+import { readProtocolScheme } from './protocol';
+import { createProtocolHandler } from './protocolHandler';
+import { killAllProxies } from './proxies';
+import { createBeforeQuitHandler } from './quitCleanup';
 import {
-  addToPath,
-  ArtifactHubHeadlampPkg,
-  defaultPluginsDir,
-  defaultUserPluginsDir,
-  getMatchingExtraFiles,
-  getPluginBinDirectories,
-  PluginManager,
-} from './plugin-management';
-import {
-  addRunCmdConsent,
+  applyCommandEnvironment,
   environmentOverrides,
-  removeRunCmdConsent,
   runScript,
   setupRunCmdHandlers,
 } from './runCmd';
-import { loadSettings, SETTINGS_PATH } from './settings';
+import { pluginConfigDirName } from './runtimeProductIdentity';
+import { isTrustedDocumentUrl, setupSecureStorageHandlers } from './secureStorage';
+import { areDevelopmentPluginsEnabled, loadSettings, SETTINGS_PATH } from './settings';
+import { getShellEnv } from './shellEnv';
+import { shouldCheckForAppUpdates } from './shouldCheckForAppUpdates';
 import {
   cleanupHeadlampTray,
   createHeadlampTray,
@@ -68,11 +95,29 @@ import {
   isTrayIconEnabled,
   setTrayIconEnabled,
 } from './tray';
+import { isAppUrl, isSafeExternalUrl } from './urlSafety';
 import windowSize from './windowSize';
+import {
+  clampZoom,
+  DEFAULT_ZOOM_FACTOR,
+  flushZoomFactorSave,
+  loadZoomFactor,
+  saveZoomFactor,
+} from './zoom';
+
+const isDev = !!process.env.ELECTRON_DEV;
 
 if (process.env.APPIMAGE) {
   app.commandLine.appendSwitch('disable-setuid-sandbox');
 }
+
+setAppConfigDirName(pluginConfigDirName(app.getName(), isDev));
+setPluginDataPath(app.getPath('userData'));
+setExtraFileDownloadsEnabled(true);
+if (process.env.NODE_ENV === 'test') {
+  setLocalhostDownloadsEnabledForTesting(true);
+}
+setInstallationIntegrityEnabled(true);
 
 // On Linux, force the GTK 3 backend. Electron 36+ defaults to GTK 4, which
 // conflicts with GTK 2/3 symbols pulled into the process by IM modules and
@@ -94,13 +139,8 @@ const ENABLE_MCP = process.env.HEADLAMP_MCP_ENABLE !== 'false';
 dotenv.config({ path: path.join(process.resourcesPath, '.env') });
 
 const settings = loadSettings(SETTINGS_PATH);
-setupSystemCAs(settings);
+const ensureCertificates = createCertificateSetup(settings);
 
-if (settings.customCAPath) {
-  setupCustomCAs(settings.customCAPath);
-}
-
-const isDev = !!process.env.ELECTRON_DEV;
 let frontendPath = '';
 
 if (isDev) {
@@ -108,7 +148,12 @@ if (isDev) {
 } else {
   frontendPath = path.join(process.resourcesPath, 'frontend', 'index.html');
 }
-const backendToken = randomBytes(32).toString('hex');
+const useExternalServer = isDev && process.env.EXTERNAL_SERVER === 'true';
+const backendToken = resolveBackendToken(
+  isDev,
+  useExternalServer,
+  process.env.HEADLAMP_BACKEND_TOKEN
+);
 
 const startUrl = (
   process.env.ELECTRON_START_URL ||
@@ -125,20 +170,13 @@ const startUrl = (
   .replace(/\\/g, '/');
 
 const args = yargs(hideBin(process.argv))
+  .parserConfiguration({ 'duplicate-arguments-array': false })
   .command(
     'list-plugins',
     'List all static and user-added plugins.',
     () => {},
     () => {
-      try {
-        const backendPath = path.join(process.resourcesPath, 'headlamp-server');
-        const stdout = execSync(`${backendPath} list-plugins`);
-        process.stdout.write(stdout);
-        process.exit(0);
-      } catch (error) {
-        console.error(`Error listing plugins: ${error}`);
-        process.exit(1);
-      }
+      process.exit(runListPluginsCommand(process.resourcesPath));
     }
   )
   .options({
@@ -153,6 +191,38 @@ const args = yargs(hideBin(process.argv))
     'watch-plugins-changes': {
       describe: 'Reloads plugins when there are changes to them or their directory',
       type: 'boolean',
+    },
+    'cache-enabled': {
+      describe: 'Enable the backend Kubernetes cache',
+      type: 'boolean',
+    },
+    'default-dark-theme': {
+      describe: 'Default Headlamp theme when the user prefers dark mode',
+      type: 'string',
+    },
+    'default-light-theme': {
+      describe: 'Default Headlamp theme when the user prefers light mode',
+      type: 'string',
+    },
+    'force-theme': {
+      describe: 'Force a specific Headlamp theme',
+      type: 'string',
+    },
+    'log-level': {
+      describe: 'Backend log verbosity',
+      type: 'string',
+    },
+    'node-shell-image': {
+      describe: 'Default image used for node shell pods',
+      type: 'string',
+    },
+    'node-shell-namespace': {
+      describe: 'Default namespace used for node shell pods',
+      type: 'string',
+    },
+    'pod-debug-image': {
+      describe: 'Default image used for pod debug containers',
+      type: 'string',
     },
     port: {
       describe: 'Port for the backend server to listen on',
@@ -185,546 +255,136 @@ if ('remote-debugging-port' in args) {
 }
 
 const isHeadlessMode = args.headless === true;
-let disableGPU = args['disable-gpu'] === true;
+const disableGPU = args['disable-gpu'];
+const windowsVMDetection = startWindowsVMDetection(disableGPU);
+if (disableGPU === true) {
+  console.info('Disabling GPU hardware acceleration. Reason: related flag is set.');
+  app.disableHardwareAcceleration();
+}
 const defaultPort = args.port || 4466;
 let actualPort = defaultPort; // Will be updated when backend starts
+/** Explicit loopback address shared by the availability probe and bundled backend. */
+const INTERNAL_BACKEND_HOST = '127.0.0.1';
+/** Maximum time to wait for the bundled backend's trusted readiness marker. */
+const INTERNAL_BACKEND_READY_TIMEOUT_MS = 30_000;
+/** Releases backend-port IPC requests after the spawned child confirms a successful bind. */
+let resolveBackendReady = () => {};
+/** Rejects backend-port IPC requests when startup cannot establish a trusted endpoint. */
+let rejectBackendReady: (error: Error) => void = () => {};
+/** Resolves when it is safe for the renderer to connect to the selected backend port. */
+let backendReady = Promise.resolve();
+/** Settlement state for the current backend generation. */
+let backendReadyState: 'pending' | 'ready' | 'failed' = 'ready';
+
+/**
+ * Creates readiness state for a new internal backend generation.
+ *
+ * @returns Nothing.
+ */
+function resetBackendReady() {
+  if (useExternalServer) {
+    return;
+  }
+  backendReadyState = 'pending';
+  backendReady = new Promise<void>((resolve, reject) => {
+    resolveBackendReady = () => {
+      backendReadyState = 'ready';
+      resolve();
+    };
+    rejectBackendReady = error => {
+      backendReadyState = 'failed';
+      reject(error);
+    };
+  });
+  // A renderer normally observes this promise through sendBackendPort. Keep early startup
+  // failures handled even when no renderer request has arrived yet.
+  void backendReady.catch(() => {});
+}
+
+resetBackendReady();
 const MAX_PORT_ATTEMPTS = Math.abs(Number(process.env.HEADLAMP_MAX_PORT_ATTEMPTS) || 100); // Maximum number of ports to try
 
-const useExternalServer = process.env.EXTERNAL_SERVER || false;
-const shouldCheckForUpdates = process.env.HEADLAMP_CHECK_FOR_UPDATES !== 'false';
+const legalDocumentsResourcePath = getLegalDocumentsResourcePath(isDev, process.resourcesPath);
+const appBuildManifestPath = isDev
+  ? resolveBuildManifestPath()
+  : path.join(legalDocumentsResourcePath, 'app-build-manifest.json');
+const legalDocuments = loadLegalDocuments(appBuildManifestPath);
+const protocolScheme = readProtocolScheme(appBuildManifestPath);
+const shouldCheckForUpdates = shouldCheckForAppUpdates(appBuildManifestPath);
+const appBuildManifest = loadBuildManifest(appBuildManifestPath);
+const productPluginCommandPolicy = productPluginCommandPolicies(
+  appBuildManifest,
+  isDev ? 'development' : 'production'
+);
+const productMetadata = readProductMetadata(appBuildManifest);
+
+/** Successful post-bind startup of an internal backend process. */
+interface InternalBackendReadyOutcome {
+  /** Identifies trusted child readiness as the first startup outcome. */
+  type: 'ready';
+}
+
+/** Internal backend exit observed before trusted post-bind readiness. */
+interface InternalBackendExitOutcome {
+  /** Identifies child-process exit as the first startup outcome. */
+  type: 'exit';
+  /** Exit status reported by the child, or null when terminated by a signal. */
+  exitCode: number | null;
+}
+
+/** Internal backend process error observed before trusted post-bind readiness. */
+interface InternalBackendErrorOutcome {
+  /** Identifies a process error as the first startup outcome. */
+  type: 'error';
+  /** Error emitted by the child process. */
+  error: Error;
+}
+
+/** Internal backend readiness marker was not observed within the startup deadline. */
+interface InternalBackendTimeoutOutcome {
+  /** Identifies expiration of the trusted readiness-marker deadline. */
+  type: 'timeout';
+}
+
+/** Indicates that none of the configured backend ports can be allocated. */
+class BackendPortAllocationError extends Error {}
+
+/** Stable backend process exit code indicating that the selected port became occupied. */
+const SERVER_ADDRESS_IN_USE_EXIT_CODE = 98;
 
 // make it global so that it doesn't get garbage collected
 let mainWindow: BrowserWindow | null;
+/** Whether backend connection details may still be delivered to the renderer. */
+let backendCredentialsAvailable = false;
+
+/** Invalidates connection details and settles pending backend-port requests after startup fails. */
+function rejectBackendStartup(error: Error) {
+  backendCredentialsAvailable = false;
+  rejectBackendReady(error);
+}
+
+function isFromMainWindowFrame(
+  event: Pick<IpcMainEvent, 'sender' | 'senderFrame'>,
+  window = mainWindow
+): boolean {
+  return (
+    !!window &&
+    !window.isDestroyed() &&
+    !!event.senderFrame &&
+    event.sender === window.webContents &&
+    event.senderFrame === window.webContents.mainFrame &&
+    isTrustedDocumentUrl(event.senderFrame.url, startUrl)
+  );
+}
 let mcpClient: MCPClient | null = null;
 let isQuitting = false;
 let hasTray = false;
 
-/**
- * `Action` is an interface for an action to be performed by the plugin manager.
- *
- * @interface
- * @property {string} identifier - The unique identifier for the action.
- * @property {'INSTALL' | 'UNINSTALL' | 'UPDATE' | 'LIST' | 'CANCEL' | 'GET'} action - The type of the action.
- * @property {string} [URL] - The URL for the action. Optional.
- * @property {string} [destinationFolder] - The destination folder for the action. Optional.
- * @property {string} [headlampVersion] - The version of Headlamp for the action. Optional.
- * @property {string} [pluginName] - The name of the plugin for the action. Optional.
- */
-interface Action {
-  identifier: string;
-  action: 'INSTALL' | 'UNINSTALL' | 'UPDATE' | 'LIST' | 'CANCEL' | 'GET';
-  URL?: string;
-  destinationFolder?: string;
-  headlampVersion?: string;
-  pluginName?: string;
-}
-
-/**
- * `ProgressResp` is an interface for progress response.
- *
- * @interface
- * @property {string} type - The type of the progress response.
- * @property {string} message - The message of the progress response.
- * @property {Record<string, any>} data - Additional data for the progress response. Optional.
- */
-interface ProgressResp {
-  type: string;
-  message: string;
-  data?: Record<string, any>;
-}
-
-/**
- * `PluginManagerEventListeners` is a class that manages event listeners for plugins-manager.
- *
- * @class
- */
-class PluginManagerEventListeners {
-  private cache: {
-    [key: string]: {
-      action: 'INSTALL' | 'UNINSTALL' | 'UPDATE' | 'LIST' | 'CANCEL';
-      progress: ProgressResp;
-      controller?: AbortController;
-      percentage?: number;
-    };
-  } = {};
-
-  constructor() {
-    this.cache = {};
-  }
-
-  /**
-   * Converts the progress response to a percentage.
-   *
-   * @param {ProgressResp} progress - The progress response object.
-   * @returns {number} The progress as a percentage.
-   */
-  private convertProgressToPercentage(progress: ProgressResp): number {
-    switch (progress.message) {
-      case 'Fetching Plugin Metadata':
-        return 20;
-      case 'Plugin Metadata Fetched':
-        return 30;
-      case 'Downloading Plugin':
-        return 50;
-      case 'Plugin Downloaded':
-        return 100;
-      default:
-        return 0;
-    }
-  }
-
-  /**
-   * Sets up event handlers for plugin-manager.
-   *
-   * @method
-   * @name setupEventHandlers
-   */
-  setupEventHandlers() {
-    ipcMain.on('plugin-manager', async (event, data) => {
-      let eventData: Action;
-
-      try {
-        eventData = JSON.parse(data) as Action;
-      } catch (error) {
-        console.error('plugin-manager: failed to parse event data as JSON:', error);
-        return;
-      }
-
-      const { identifier, action } = eventData;
-      const updateCache = (progress: ProgressResp) => {
-        const percentage = this.convertProgressToPercentage(progress);
-        this.cache[identifier].progress = progress;
-        this.cache[identifier].percentage = percentage;
-      };
-
-      switch (action) {
-        case 'INSTALL':
-          this.handleInstall(eventData, updateCache);
-          break;
-        case 'UPDATE':
-          this.handleUpdate(eventData, updateCache);
-          break;
-        case 'UNINSTALL':
-          this.handleUninstall(eventData, updateCache);
-          break;
-        case 'LIST':
-          this.handleList(event, eventData);
-          break;
-        case 'CANCEL':
-          this.handleCancel(event, identifier);
-          break;
-        case 'GET':
-          this.handleGet(event, identifier);
-          break;
-        default:
-          console.error(`Unknown action: ${action}`);
-      }
-    });
-  }
-
-  /**
-   * Handles the installation process.
-   *
-   * @method
-   * @name handleInstall
-   * @private
-   */
-  private async handleInstall(eventData: Action, updateCache: (progress: ProgressResp) => void) {
-    const { identifier, URL, destinationFolder, headlampVersion, pluginName } = eventData;
-
-    if (!mainWindow) {
-      return { type: 'error', message: 'Main window is not available' };
-    }
-
-    if (!URL) {
-      return { type: 'error', message: 'URL is required' };
-    }
-
-    const controller = new AbortController();
-
-    this.cache[identifier] = {
-      action: 'INSTALL',
-      progress: { type: 'info', message: 'waiting for user consent' },
-      percentage: 0,
-      controller,
-    };
-
-    let pluginInfo: ArtifactHubHeadlampPkg | undefined = undefined;
-    try {
-      pluginInfo = await PluginManager.fetchPluginInfo(URL, { signal: controller.signal });
-    } catch (error) {
-      console.error('Error fetching plugin info:', error);
-      dialog.showErrorBox(
-        i18n.t('Failed to fetch plugin info'),
-        i18n.t('An error occurred while fetching plugin info from {{  URL }}.', { URL })
-      );
-      return { type: 'error', message: 'Failed to fetch plugin info' };
-    }
-
-    const { matchingExtraFiles } = getMatchingExtraFiles(
-      pluginInfo?.extraFiles ? pluginInfo?.extraFiles : {}
-    );
-    const extraUrls = matchingExtraFiles.map(file => file.url);
-    const allUrls = [pluginInfo.archiveURL, ...extraUrls].join(', ');
-
-    const dialogOptions: MessageBoxOptions = {
-      type: 'question',
-      buttons: [i18n.t('Yes'), i18n.t('No')],
-      defaultId: 1,
-      title: i18n.t('Plugin Installation'),
-      message: i18n.t('Do you want to install the plugin "{{ pluginName }}"?', { pluginName }),
-      detail: i18n.t('You are about to install a plugin from: {{ url }}\nDo you want to proceed?', {
-        url: allUrls,
-      }),
-    };
-
-    let userChoice: number;
-    try {
-      const answer = await dialog.showMessageBox(mainWindow, dialogOptions);
-      userChoice = answer.response;
-    } catch (error) {
-      console.error('Error during installation process:', error);
-      return { type: 'error', message: 'An error occurred during the installation process' };
-    }
-
-    console.log('User response:', userChoice);
-    if (userChoice === 1) {
-      // User clicked "No"
-      this.cache[identifier] = {
-        action: 'INSTALL',
-        progress: { type: 'error', message: 'installation cancelled due to user consent' },
-        percentage: 0,
-        controller,
-      };
-      return { type: 'error', message: 'Installation cancelled due to user consent' };
-    }
-
-    // User clicked "Yes", proceed with installation
-    this.cache[identifier] = {
-      action: 'INSTALL',
-      progress: { type: 'info', message: 'installing plugin' },
-      percentage: 10,
-      controller,
-    };
-
-    addRunCmdConsent(pluginInfo);
-
-    PluginManager.installFromPluginPkg(
-      pluginInfo,
-      destinationFolder,
-      headlampVersion,
-      progress => {
-        updateCache(progress);
-      },
-      controller.signal
-    );
-
-    return { type: 'info', message: 'Installation started' };
-  }
-  /**
-   * Handles the update process.
-   *
-   * @method
-   * @name handleUpdate
-   * @private
-   */
-  private handleUpdate(eventData: Action, updateCache: (progress: ProgressResp) => void) {
-    const { identifier, pluginName, destinationFolder, headlampVersion } = eventData;
-    if (!pluginName) {
-      this.cache[identifier] = {
-        action: 'UPDATE',
-        progress: { type: 'error', message: 'Plugin Name is required' },
-      };
-      return;
-    }
-
-    const controller = new AbortController();
-    this.cache[identifier] = {
-      action: 'UPDATE',
-      percentage: 10,
-      progress: { type: 'info', message: 'updating plugin' },
-      controller,
-    };
-
-    PluginManager.update(
-      pluginName,
-      destinationFolder,
-      headlampVersion,
-      progress => {
-        updateCache(progress);
-      },
-      controller.signal
-    );
-  }
-
-  /**
-   * Handles the uninstallation process.
-   *
-   * @method
-   * @name handleUninstall
-   * @private
-   */
-  private handleUninstall(eventData: Action, updateCache: (progress: ProgressResp) => void) {
-    const { identifier, pluginName, destinationFolder } = eventData;
-    if (!pluginName) {
-      this.cache[identifier] = {
-        action: 'UNINSTALL',
-        progress: { type: 'error', message: 'Plugin Name is required' },
-      };
-      return;
-    }
-
-    this.cache[identifier] = {
-      action: 'UNINSTALL',
-      progress: { type: 'info', message: 'uninstalling plugin' },
-    };
-
-    removeRunCmdConsent(pluginName);
-
-    PluginManager.uninstall(pluginName, destinationFolder, progress => {
-      updateCache(progress);
-    });
-  }
-
-  /**
-   * Handles the list event.
-   *
-   * Lists plugins from all three directories (shipped, user-installed, development)
-   * and returns a combined list with their locations.
-   *
-   * @method
-   * @name handleList
-   * @param {Electron.IpcMainEvent} event - The IPC Main Event.
-   * @param {Action} eventData - The event data.
-   * @private
-   */
-  private handleList(event: Electron.IpcMainEvent, eventData: Action) {
-    const { identifier, destinationFolder } = eventData;
-
-    // If a specific folder is requested, list only from that folder
-    if (destinationFolder) {
-      PluginManager.list(destinationFolder, progress => {
-        event.sender.send(
-          'plugin-manager',
-          JSON.stringify({ identifier: identifier, ...progress })
-        );
-      });
-      return;
-    }
-
-    // Otherwise, list from all three directories
-    try {
-      const allPlugins: any[] = [];
-
-      // List from shipped plugins (.plugins)
-      const shippedDir = path.join(__dirname, '.plugins');
-      try {
-        const shippedPlugins = PluginManager.list(shippedDir);
-        if (shippedPlugins) {
-          allPlugins.push(...shippedPlugins);
-        }
-      } catch (error: any) {
-        // Only ignore if directory doesn't exist, log other errors
-        if (error?.code !== 'ENOENT') {
-          console.error('Error listing shipped plugins:', error);
-        }
-      }
-
-      // List from user-installed plugins (user-plugins)
-      const userDir = defaultUserPluginsDir();
-      try {
-        const userPlugins = PluginManager.list(userDir);
-        if (userPlugins) {
-          allPlugins.push(...userPlugins);
-        }
-      } catch (error: any) {
-        // Only ignore if directory doesn't exist, log other errors
-        if (error?.code !== 'ENOENT') {
-          console.error('Error listing user plugins:', error);
-        }
-      }
-
-      // List from development plugins (plugins)
-      const devDir = defaultPluginsDir();
-      try {
-        const devPlugins = PluginManager.list(devDir);
-        if (devPlugins) {
-          allPlugins.push(...devPlugins);
-        }
-      } catch (error: any) {
-        // Only ignore if directory doesn't exist, log other errors
-        if (error?.code !== 'ENOENT') {
-          console.error('Error listing development plugins:', error);
-        }
-      }
-
-      // Send combined results
-      event.sender.send(
-        'plugin-manager',
-        JSON.stringify({
-          identifier: identifier,
-          type: 'success',
-          message: 'Plugins Listed',
-          data: allPlugins,
-        })
-      );
-    } catch (error) {
-      event.sender.send(
-        'plugin-manager',
-        JSON.stringify({
-          identifier: identifier,
-          type: 'error',
-          message: error instanceof Error ? error.message : String(error),
-        })
-      );
-    }
-  }
-
-  /**
-   * Handles the cancel event.
-   *
-   * @method
-   * @name handleCancel
-   * @param {Electron.IpcMainEvent} event - The IPC Main Event.
-   * @param {string} identifier - The identifier of the event to cancel.
-   * @private
-   */
-  private handleCancel(event: Electron.IpcMainEvent, identifier: string) {
-    const cacheEntry = this.cache[identifier];
-    if (cacheEntry?.controller) {
-      cacheEntry.controller.abort();
-      event.sender.send(
-        'plugin-manager',
-        JSON.stringify({ type: 'success', message: 'cancelled' })
-      );
-    }
-  }
-
-  /**
-   * Handles the get event.
-   *
-   * @method
-   * @name handleGet
-   * @param {Electron.IpcMainEvent} event - The IPC Main Event.
-   * @param {string} identifier - The identifier of the event to get.
-   * @private
-   */
-  private handleGet(event: Electron.IpcMainEvent, identifier: string) {
-    const cacheEntry = this.cache[identifier];
-    if (cacheEntry) {
-      event.sender.send(
-        'plugin-manager',
-        JSON.stringify({
-          identifier: identifier,
-          ...cacheEntry.progress,
-          percentage: cacheEntry.percentage,
-        })
-      );
-    } else {
-      event.sender.send(
-        'plugin-manager',
-        JSON.stringify({
-          type: 'error',
-          message: 'No such operation in progress',
-        })
-      );
-    }
-  }
-}
-
-/**
- * Returns the user's preferred shell or a fallback shell.
- * @returns A promise that resolves to the shell path.
- */
-async function getShell(): Promise<string> {
-  // Fallback chain
-  const shells = ['/bin/zsh', '/bin/bash', '/bin/sh'];
-  let userShell = '';
-
-  try {
-    userShell = userInfo().shell || process.env.SHELL || '';
-    if (userShell) shells.unshift(userShell);
-  } catch (error) {
-    console.error('Failed to get user shell:', error);
-  }
-
-  for (const shell of shells) {
-    try {
-      await fsPromises.stat(shell);
-      return shell;
-    } catch (error) {
-      console.error(`Shell not found: ${shell}, error: ${error}`);
-    }
-  }
-
-  console.error('No valid shell found, defaulting to /bin/sh');
-  return '/bin/sh';
-}
-
-/**
- * Retrieves the environment variables from the user's shell.
- * @returns A promise that resolves to the shell environment.
- */
-async function getShellEnv(): Promise<NodeJS.ProcessEnv> {
-  const execPromisify = promisify(exec);
-  const shell = await getShell();
-  const isWindows = process.platform === 'win32';
-
-  // For Windows, just return the current environment
-  if (isWindows) {
-    return { ...process.env };
-  }
-
-  // For Unix-like systems
-  const isZsh = shell.includes('zsh');
-  // interactive is supported only on zsh
-  const shellArgs = isZsh ? ['--login', '--interactive', '-c'] : ['--login', '-c'];
-
-  try {
-    const env = { ...process.env, DISABLE_AUTO_UPDATE: 'true' };
-    let stdout: string;
-    let isEnvNull = false;
-
-    try {
-      // Try env -0 first
-      const command = 'env -0';
-      ({ stdout } = await execPromisify(`${shell} ${shellArgs.join(' ')} '${command}'`, {
-        encoding: 'utf8',
-        timeout: 10000,
-        env,
-      }));
-      isEnvNull = true;
-    } catch (error) {
-      // If env -0 fails, fall back to env
-      console.log('env -0 failed, falling back to env');
-      const command = 'env';
-      ({ stdout } = await execPromisify(`${shell} ${shellArgs.join(' ')} '${command}'`, {
-        encoding: 'utf8',
-        timeout: 10000,
-        env,
-      }));
-    }
-
-    const processLines = (separator: string) => {
-      return stdout.split(separator).reduce((acc, line) => {
-        const firstEqualIndex = line.indexOf('=');
-        if (firstEqualIndex > 0) {
-          const key = line.slice(0, firstEqualIndex);
-          const value = line.slice(firstEqualIndex + 1);
-          acc[key] = value;
-        }
-        return acc;
-      }, {} as NodeJS.ProcessEnv);
-    };
-
-    const envVars = isEnvNull ? processLines('\0') : processLines('\n');
-    const mergedEnv = { ...process.env, ...envVars };
-    return mergedEnv;
-  } catch (error) {
-    console.error('Failed to get shell environment:', error);
-    return process.env;
-  }
-}
+const protocolHandler = createProtocolHandler({
+  protocolScheme,
+  startUrl,
+  getMainWindow: () => mainWindow,
+});
 
 let shellEnvironmentPromise: Promise<NodeJS.ProcessEnv> | null = null;
 
@@ -738,7 +398,14 @@ export async function getShellEnvironment(): Promise<NodeJS.ProcessEnv> {
         return {};
       });
   }
-  return { ...process.env, ...(await shellEnvironmentPromise) };
+  const resourcesDirectory = isDev
+    ? path.resolve(__dirname, '../resources')
+    : process.resourcesPath;
+  return applyCommandEnvironment(
+    { ...process.env, ...(await shellEnvironmentPromise) },
+    appBuildManifest,
+    resourcesDirectory
+  );
 }
 
 /**
@@ -757,7 +424,7 @@ async function isPortAvailable(port: number): Promise<boolean> {
     });
 
     try {
-      server.listen({ port, host: 'localhost', exclusive: true });
+      server.listen({ port, host: INTERNAL_BACKEND_HOST, exclusive: true });
     } catch (err) {
       server.emit('error', err as NodeJS.ErrnoException);
     }
@@ -767,21 +434,14 @@ async function isPortAvailable(port: number): Promise<boolean> {
 /**
  * Find an available port starting from the default port
  * Tries to find a free port, skipping all occupied ports (including Headlamp)
+ * @param startPort - First port to probe within the configured range.
  * @returns Available port number, or throws if no port found after MAX_PORT_ATTEMPTS
  */
 async function findAvailablePort(startPort: number): Promise<number> {
-  for (let i = 0; i < MAX_PORT_ATTEMPTS; i++) {
-    const port = startPort + i;
-    // Skip ports already used by another Headlamp instance.
-    const headlampPIDs = await getHeadlampPIDsOnPort(port);
-    if (headlampPIDs && headlampPIDs.length > 0) {
-      console.info(
-        `Port ${port} is occupied by Headlamp process(es) ${headlampPIDs.join(
-          ', '
-        )}, trying next port...`
-      );
-      continue;
-    }
+  const endPort = defaultPort + MAX_PORT_ATTEMPTS - 1;
+  for (let port = startPort; port <= endPort; port++) {
+    // Probe the socket first so normal startup does not load and retain the
+    // process-inspection dependency when the preferred port is free.
     const available = await isPortAvailable(port);
 
     if (available) {
@@ -791,31 +451,42 @@ async function findAvailablePort(startPort: number): Promise<number> {
       return port;
     }
 
-    console.info(`Port ${port} is occupied by another process, trying next port...`);
+    console.info(`Port ${port} is occupied, trying next port...`);
   }
 
-  throw new Error(
+  throw new BackendPortAllocationError(
     `Could not find an available port after ${MAX_PORT_ATTEMPTS} attempts starting from ${startPort}`
   );
 }
 
-async function startServer(flags: string[] = []): Promise<ChildProcessWithoutNullStreams> {
-  const serverFilePath = isDev
+async function startServer(
+  flags: string[] = [],
+  startPort = defaultPort
+): Promise<ChildProcessWithoutNullStreams> {
+  const defaultServerFilePath = isDev
     ? path.resolve('../backend/headlamp-server')
     : path.join(process.resourcesPath, './headlamp-server');
+  // The bind-race E2E uses a fixture for one child generation. Retries must launch
+  // the real backend so it remains Electron's direct child on every platform.
+  const testServerFilePath = isDev ? process.env.HEADLAMP_E2E_BACKEND_PATH : undefined;
+  const serverFilePath = testServerFilePath || defaultServerFilePath;
+  delete process.env.HEADLAMP_E2E_BACKEND_PATH;
 
-  actualPort = await findAvailablePort(defaultPort);
+  actualPort = await findAvailablePort(startPort);
 
-  let serverArgs: string[] = ['--listen-addr=localhost', `--port=${actualPort}`];
+  let serverArgs: string[] = [
+    `--listen-addr=${INTERNAL_BACKEND_HOST}`,
+    `--port=${actualPort}`,
+    '--app-name',
+    productMetadata?.backendAppName ?? app.getName(),
+  ];
   if (!!args.kubeconfig) {
     serverArgs = serverArgs.concat(['--kubeconfig', args.kubeconfig]);
   }
 
-  const manifestDir = isDev ? path.resolve('./') : process.resourcesPath;
-  const manifestFile = path.join(manifestDir, 'app-build-manifest.json');
   let buildManifest: Record<string, any> = {};
   try {
-    const manifestContent = await fsPromises.readFile(manifestFile, 'utf8');
+    const manifestContent = await fsPromises.readFile(appBuildManifestPath, 'utf8');
     buildManifest = JSON.parse(manifestContent);
   } catch (err) {
     // If the manifest doesn't exist or can't be read, fall back to empty object
@@ -826,10 +497,6 @@ async function startServer(flags: string[] = []): Promise<ChildProcessWithoutNul
   if (!!proxyUrls && proxyUrls.length > 0) {
     serverArgs = serverArgs.concat(['--proxy-urls', proxyUrls.join(',')]);
   }
-  if (args.watchPluginsChanges !== undefined) {
-    serverArgs.push(`--watch-plugins-changes=${args.watchPluginsChanges}`);
-  }
-
   const bundledPlugins = path.join(process.resourcesPath, '.plugins');
 
   // Enable the Helm and dynamic cluster endpoints
@@ -857,9 +524,6 @@ async function startServer(flags: string[] = []): Promise<ChildProcessWithoutNul
     // Directory doesn't exist or is not readable — ignore and continue.
   }
 
-  serverArgs = serverArgs.concat(flags);
-  console.log('arguments passed to backend server', serverArgs);
-
   let extendedEnv;
   try {
     extendedEnv = await getShellEnv();
@@ -867,16 +531,38 @@ async function startServer(flags: string[] = []): Promise<ChildProcessWithoutNul
     console.error('Failed to get shell environment, using default:', error);
     extendedEnv = process.env;
   }
+  const managedPolicy = await loadManagedPolicy({
+    userDataPath: app.getPath('userData'),
+    env: extendedEnv,
+    productName: productMetadata?.productName ?? app.getName(),
+    appId: readMacOSAppId(appBuildManifest),
+    backendExecutable: defaultServerFilePath,
+  });
+  if (managedPolicy.adminSettingsPath) {
+    serverArgs.push('--settings', managedPolicy.adminSettingsPath);
+  }
 
-  const options = {
-    detached: true,
-    windowsHide: true,
-    env: {
-      ...extendedEnv,
-    },
-  };
+  serverArgs = serverArgs.concat([
+    '--plugins-dir',
+    defaultPluginsDir(),
+    '--user-plugins-dir',
+    defaultUserPluginsDir(),
+    '--kubeconfig-dir',
+    defaultKubeConfigsDir(),
+  ]);
 
-  return spawn(serverFilePath, serverArgs, options);
+  serverArgs = serverArgs.concat(flags);
+  const launch = spawnBackendWithManagedPolicy(
+    spawn,
+    serverFilePath,
+    serverArgs,
+    args as BackendPolicyCommandLine,
+    managedPolicy,
+    extendedEnv
+  );
+  console.log('arguments passed to backend server', launch.commandLine);
+  logPolicyDiagnostics(launch.diagnostics);
+  return launch.process;
 }
 
 /**
@@ -903,6 +589,8 @@ async function isWSL(): Promise<boolean> {
 let serverProcess: ChildProcessWithoutNullStreams | null;
 let intentionalQuit: boolean;
 let serverProcessQuit: boolean;
+/** Child processes that emitted the trusted post-bind readiness marker. */
+const readyServerProcesses = new WeakSet<ChildProcessWithoutNullStreams>();
 
 function quitServerProcess() {
   if ((!serverProcess || serverProcessQuit) && process.platform !== 'win32') {
@@ -1215,7 +903,13 @@ function setMenu(appWindow: BrowserWindow | null, newAppMenu: AppMenu[] = []) {
   let menu: Electron.Menu;
   try {
     const menuTemplate: (MenuItemConstructorOptions | MenuItem)[] =
-      menusToTemplate(appWindow, appMenu) || [];
+      menusToTemplate(appWindow, appMenu, loadFullMenu, {
+        startUrl,
+        openExternal: url => shell.openExternal(url),
+        openAboutDialog: () => appWindow?.webContents.send('open-about-dialog'),
+        adjustZoom,
+        setZoom,
+      }) || [];
     menu = Menu.buildFromTemplate(menuTemplate);
   } catch (e) {
     console.error(`Failed to build menus from template ${appMenu}:`, e);
@@ -1266,57 +960,10 @@ function updateMenuLabels(menus: AppMenu[]) {
   });
 }
 
-export interface AppMenu extends Omit<Partial<MenuItemConstructorOptions>, 'click'> {
-  /** A URL to open (if not starting with http, then it'll be opened in the external browser) */
-  url?: string;
-  /** The submenus of this menu */
-  submenu?: AppMenu[];
-  /** A string identifying this menu */
-  id: string;
-  /** Whether to render this menu only after plugins are loaded (to give it time for the plugins
-   * to override the menu) */
-  afterPlugins?: boolean;
-}
-
-function menusToTemplate(mainWindow: BrowserWindow | null, menusFromPlugins: AppMenu[]) {
-  const menusToDisplay: MenuItemConstructorOptions[] = [];
-  menusFromPlugins.forEach(appMenu => {
-    const { url, afterPlugins = false, ...otherProps } = appMenu;
-    const menu: MenuItemConstructorOptions = otherProps;
-
-    if (!loadFullMenu && !!afterPlugins) {
-      return;
-    }
-
-    // Handle the "About" menu item from the Help menu specially
-    if (appMenu.id === 'original-about-help') {
-      menu.click = () => {
-        mainWindow?.webContents.send('open-about-dialog');
-      };
-    } else if (!!url) {
-      menu.click = async () => {
-        // Open external links in the external browser.
-        if (!!mainWindow && !url.startsWith('http')) {
-          mainWindow.webContents.loadURL(url);
-        } else {
-          await shell.openExternal(url);
-        }
-      };
-    }
-
-    // If the menu has a submenu, then recursively convert it.
-    if (Array.isArray(otherProps.submenu)) {
-      menu.submenu = menusToTemplate(mainWindow, otherProps.submenu);
-    }
-
-    menusToDisplay.push(menu);
-  });
-
-  return menusToDisplay;
-}
-
 async function getRunningHeadlampPIDs() {
-  const processes = await find_process('name', 'headlamp-server.*');
+  // Process inspection is only needed during cleanup, not normal startup.
+  const { default: findProcess } = await import('find-process');
+  const processes = await findProcess('name', 'headlamp-server.*');
   // Only consider processes owned by the current user: on shared machines
   // (e.g. Windows remote desktop servers) other users run their own
   // headlamp-server and we must never touch those.
@@ -1328,111 +975,141 @@ async function getRunningHeadlampPIDs() {
   return ownPids;
 }
 
-/**
- * Check if a specific port is occupied by a Headlamp process
- * @returns Array of Headlamp PIDs using the port, or null if port is free or used by another process
- */
-async function getHeadlampPIDsOnPort(port: number): Promise<number[] | null> {
-  try {
-    // Get all Headlamp processes
-    const headlampProcesses = await find_process('name', 'headlamp-server');
-    if (headlampProcesses.length === 0) {
-      return null;
-    }
-
-    // Parse command line arguments to find which Headlamp process is using this port
-    const headlampOnPort = headlampProcesses.filter(p => {
-      if (!p.cmd) return false;
-
-      // Look for --port=XXXX or --port XXXX in the command line
-      const portRegex = /--port[=\s]+(\d+)/;
-      const match = p.cmd.match(portRegex);
-
-      if (match && match[1]) {
-        const processPort = parseInt(match[1], 10);
-        return processPort === port;
-      }
-
-      // If no port specified, Headlamp uses default port 4466
-      if (port === 4466 && !p.cmd.includes('--port')) {
-        return true;
-      }
-
-      return false;
-    });
-
-    if (headlampOnPort.length === 0) {
-      return null;
-    }
-
-    // Scope to the current user's processes, like getRunningHeadlampPIDs():
-    // another user's server on the port is just a generic occupied port
-    // (isPortAvailable still detects it), not ours to report or touch.
-    const ownPids = await filterUserOwnedPids(headlampOnPort.map(p => p.pid));
-    if (ownPids.length === 0) {
-      return null;
-    }
-
-    return ownPids;
-  } catch (error) {
-    console.error(`Error checking if port ${port} is used by Headlamp:`, error);
-    return null;
-  }
-}
-
 function killProcess(pid: number) {
   if (process.platform === 'win32') {
     // Otherwise on Windows the process will stick around.
-    execSync('taskkill /pid ' + pid + ' /T /F');
+    execFileSync('taskkill', ['/pid', String(pid), '/T', '/F']);
   } else {
     process.kill(pid, 'SIGHUP');
   }
 }
 
 const ZOOM_FILE_PATH = path.join(app.getPath('userData'), 'headlamp-config.json');
-let cachedZoom: number = 1.0;
+let cachedZoom: number = DEFAULT_ZOOM_FACTOR;
 
-function saveZoomFactor(factor: number) {
-  try {
-    fs.writeFileSync(ZOOM_FILE_PATH, JSON.stringify({ zoomFactor: factor }), 'utf-8');
-  } catch (err) {
-    console.error('Failed to save zoom factor:', err);
+function applyZoom(forceRefresh = false) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
   }
+
+  const wc = mainWindow.webContents;
+  // The window may be mid-close (e.g. deferred scheduleApplyZoom callbacks);
+  // setZoomFactor on a destroyed WebContents throws.
+  if (!wc || wc.isDestroyed()) {
+    return;
+  }
+
+  // Chromium's renderer process skips re-calculating layout and re-scaling
+  // newly painted DOM elements if it believes the zoom factor is already set
+  // to cachedZoom (e.g. on in-page SPA navigation or window focus/restore).
+  // Nudging the zoomFactor slightly (±0.001) forces Chromium to recognize
+  // a factor change and re-layout/repaint the page, then we immediately restore
+  // it to the target cachedZoom.
+  if (forceRefresh && cachedZoom !== DEFAULT_ZOOM_FACTOR) {
+    let nudge = clampZoom(cachedZoom + 0.001);
+    if (nudge === cachedZoom) {
+      nudge = clampZoom(cachedZoom - 0.001);
+    }
+    wc.setZoomFactor(nudge);
+  }
+  wc.setZoomFactor(cachedZoom);
 }
 
-async function loadZoomFactor(): Promise<number> {
-  try {
-    const content = await fsPromises.readFile(ZOOM_FILE_PATH, 'utf-8');
-    const { zoomFactor = 1.0 } = JSON.parse(content);
-    return typeof zoomFactor === 'number' ? zoomFactor : 1.0;
-  } catch (err) {
-    console.error('Failed to load zoom factor, defaulting to 1.0:', err);
-    return 1.0;
-  }
-}
+function scheduleApplyZoom(forceRefresh = false) {
+  applyZoom(forceRefresh);
+  setImmediate(() => {
+    applyZoom(forceRefresh);
 
-// The zoom factor should respect the fixed limits set by Electron.
-function clampZoom(factor: number) {
-  return Math.min(5.0, Math.max(0.25, factor));
+    // Re-grab webContents: the window may have closed since scheduling.
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return;
+    }
+    const wc = mainWindow.webContents;
+    if (!wc || wc.isDestroyed()) {
+      return;
+    }
+
+    wc.executeJavaScript(
+      'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))'
+    )
+      .then(() => applyZoom(forceRefresh))
+      .catch(() => {});
+  });
 }
 
 function setZoom(factor: number) {
-  cachedZoom = factor;
-  mainWindow?.webContents.setZoomFactor(cachedZoom);
+  cachedZoom = clampZoom(factor);
+  applyZoom(false);
+  saveZoomFactor(ZOOM_FILE_PATH, cachedZoom);
 }
 
 function adjustZoom(delta: number) {
-  const newZoom = clampZoom(cachedZoom + delta);
-  setZoom(newZoom);
+  setZoom(cachedZoom + delta);
 }
+
+// React Router in the frontend renderer sends 'route-changed' after rendering
+// and painting a new route; re-apply zoom with forceRefresh to ensure the new view
+// is rendered at the correct scale. Registered outside createWindow so it is not
+// re-attached multiple times when the window is reopened (e.g. on macOS activate).
+ipcMain.on('route-changed', () => {
+  scheduleApplyZoom(true);
+});
 
 function startElectron() {
   console.info('App starting...');
+
+  const gotTheLock = app.requestSingleInstanceLock();
+  if (!gotTheLock) {
+    app.quit();
+    return;
+  }
 
   // Increase max listeners to prevent false positive warnings
   // The app legitimately needs multiple IPC listeners (currently 11)
   // Default is 10, setting to 20 provides headroom for future additions
   ipcMain.setMaxListeners(20);
+
+  /** Sends the launch token only after the current backend generation is ready. */
+  async function sendBackendToken(event: IpcMainEvent): Promise<void> {
+    const requestedBackendReady = backendReady;
+    try {
+      await requestedBackendReady;
+    } catch {
+      return;
+    }
+    if (
+      requestedBackendReady !== backendReady ||
+      !backendCredentialsAvailable ||
+      !isFromMainWindowFrame(event)
+    ) {
+      return;
+    }
+    event.sender.send('backend-token', backendToken);
+  }
+  ipcMain.on('request-backend-token', sendBackendToken);
+
+  /**
+   * Sends the selected port after the internal backend accepts its launch token.
+   *
+   * @param event - Backend-port request from the trusted main renderer frame.
+   */
+  async function sendBackendPort(event: IpcMainEvent): Promise<void> {
+    const requestedBackendReady = backendReady;
+    try {
+      await requestedBackendReady;
+    } catch {
+      return;
+    }
+    if (
+      requestedBackendReady !== backendReady ||
+      !backendCredentialsAvailable ||
+      !isFromMainWindowFrame(event)
+    ) {
+      return;
+    }
+    event.sender.send('backend-port', actualPort);
+  }
+  ipcMain.on('request-backend-port', sendBackendPort);
 
   let appVersion: string;
   if (isDev && process.env.HEADLAMP_APP_VERSION) {
@@ -1444,80 +1121,120 @@ function startElectron() {
 
   console.log('Check for updates: ', shouldCheckForUpdates);
 
+  /**
+   * Starts the bundled backend and waits for its trusted post-bind output marker.
+   *
+   * Renderer readiness is released only after the spawned child reports a successful
+   * socket bind. If the child loses the port-allocation race, startup is retried
+   * with a newly selected port without sending the token to the port owner.
+   *
+   * @param startPort - First port to consider for this startup attempt.
+   * @returns The backend child process that owns the selected listening socket.
+   * @throws When the backend exits before binding its selected port.
+   */
+  async function startInternalBackend(
+    startPort = defaultPort
+  ): Promise<ChildProcessWithoutNullStreams> {
+    const startedServerProcess = await startServer([], startPort);
+    serverProcess = startedServerProcess;
+    serverProcessQuit = false;
+    attachServerEventHandlers(startedServerProcess);
+    let stopObservingReadiness = () => {};
+    /** Reports when this spawned child confirms that it owns the listening socket. */
+    const readyOutcome = new Promise<InternalBackendReadyOutcome>(resolve => {
+      stopObservingReadiness = observeInternalBackendReady(startedServerProcess.stdout, () => {
+        resolve({ type: 'ready' });
+      });
+    });
+    /** Reports an exit that occurs before trusted post-bind readiness. */
+    const exitOutcome = new Promise<InternalBackendExitOutcome | InternalBackendErrorOutcome>(
+      resolve => {
+        startedServerProcess.once('exit', exitCode => {
+          stopObservingReadiness();
+          resolve({ type: 'exit', exitCode });
+        });
+        startedServerProcess.once('error', error => {
+          stopObservingReadiness();
+          resolve({ type: 'error', error });
+        });
+      }
+    );
+    /** Prevents malformed or missing child output from blocking desktop startup forever. */
+    let readinessTimeout: NodeJS.Timeout | undefined;
+    const timeoutOutcome = new Promise<InternalBackendTimeoutOutcome>(resolve => {
+      readinessTimeout = setTimeout(
+        () => resolve({ type: 'timeout' }),
+        INTERNAL_BACKEND_READY_TIMEOUT_MS
+      );
+    });
+    /** First terminal startup outcome for this child process. */
+    const outcome = await Promise.race([readyOutcome, exitOutcome, timeoutOutcome]);
+    clearTimeout(readinessTimeout);
+    stopObservingReadiness();
+
+    if (outcome.type === 'timeout') {
+      startedServerProcess.kill();
+      throw new Error(
+        `Backend did not become ready within ${INTERNAL_BACKEND_READY_TIMEOUT_MS} ms`
+      );
+    }
+
+    if (outcome.type === 'error') {
+      throw new Error(`Backend failed to start: ${outcome.error.message}`, {
+        cause: outcome.error,
+      });
+    }
+    if (outcome.type === 'exit') {
+      if (outcome.exitCode === SERVER_ADDRESS_IN_USE_EXIT_CODE) {
+        console.warn('Server failed to start because its selected port became occupied; retrying');
+        return startInternalBackend(actualPort + 1);
+      }
+      throw new Error(`Backend exited before becoming ready with code ${outcome.exitCode}`);
+    }
+
+    readyServerProcesses.add(startedServerProcess);
+    backendCredentialsAvailable = true;
+    resolveBackendReady();
+    return startedServerProcess;
+  }
+
   async function startServerIfNeeded() {
+    if (useExternalServer) {
+      await waitForExternalBackend(actualPort, backendToken);
+      backendCredentialsAvailable = true;
+      return;
+    }
     if (!useExternalServer) {
+      if (
+        backendCredentialsAvailable &&
+        serverProcess &&
+        serverProcess.exitCode === null &&
+        !serverProcess.killed
+      ) {
+        return;
+      }
+      if (backendReadyState !== 'pending') {
+        resetBackendReady();
+      }
       try {
         // Try to start the server (it will find an available port)
-        serverProcess = await startServer();
-        attachServerEventHandlers(serverProcess);
-
-        serverProcess.addListener('exit', async e => {
-          const ERROR_ADDRESS_IN_USE = 98;
-          if (e === ERROR_ADDRESS_IN_USE) {
-            // This is a fallback - we should have already checked for port conflicts
-            // before starting the server. This handles edge cases where the port
-            // became occupied between our check and the server start.
-            console.warn('Server failed to start due to address in use (unexpected)');
-
-            const runningHeadlamp = await getRunningHeadlampPIDs();
-
-            if (!mainWindow) {
-              return;
-            }
-
-            if (!!runningHeadlamp) {
-              const resp = dialog.showMessageBoxSync(mainWindow, {
-                title: i18n.t('Another process is running'),
-                message: i18n.t(
-                  'Looks like another process is already running. Continue by terminating that process automatically, or quit?'
-                ),
-                type: 'question',
-                buttons: [i18n.t('Continue'), i18n.t('Quit')],
-              });
-
-              if (resp === 0) {
-                runningHeadlamp.forEach(pid => {
-                  try {
-                    killProcess(pid);
-                  } catch (e: unknown) {
-                    const message = e instanceof Error ? e.message : String(e);
-                    console.error(`Failed to kill process with PID ${pid}: ${message}`);
-                  }
-                });
-
-                // Wait a bit and retry
-                await new Promise(resolve => setTimeout(resolve, 1000));
-              } else {
-                mainWindow.close();
-                return;
-              }
-            }
-
-            // If we couldn't kill the process, warn the user and quit.
-            const processes = await getRunningHeadlampPIDs();
-            if (!!processes) {
-              dialog.showMessageBoxSync({
-                type: 'warning',
-                title: i18n.t('Failed to quit the other running process'),
-                message: i18n.t(
-                  `Could not quit the other running process, PIDs: {{ process_list }}. Please stop that process and relaunch the app.`,
-                  { process_list: processes }
-                ),
-              });
-
-              mainWindow.close();
-              return;
-            }
-            serverProcess = await startServer();
-            attachServerEventHandlers(serverProcess);
-          }
-        });
+        await startInternalBackend();
       } catch (error: unknown) {
+        if (!(error instanceof BackendPortAllocationError)) {
+          const message = error instanceof Error ? error.message : String(error);
+          rejectBackendStartup(error instanceof Error ? error : new Error(message));
+          console.error('Backend failed to start:', message);
+          dialog.showErrorBox(i18n.t('Failed to start'), message);
+          mainWindow?.close();
+          return;
+        }
+
         // Failed to find an available port after all attempts
         const message = error instanceof Error ? error.message : String(error);
         console.error('Failed to find an available port:', message);
 
         if (!mainWindow) {
+          rejectBackendStartup(error instanceof Error ? error : new Error(message));
           console.error('Cannot show dialog - no main window available');
           return;
         }
@@ -1555,11 +1272,13 @@ function startElectron() {
 
             // Retry starting the server
             try {
-              serverProcess = await startServer();
-              attachServerEventHandlers(serverProcess);
+              await startInternalBackend();
             } catch (retryError: unknown) {
               const retryMessage =
                 retryError instanceof Error ? retryError.message : String(retryError);
+              rejectBackendStartup(
+                retryError instanceof Error ? retryError : new Error(retryMessage)
+              );
               console.error('Failed to start server after killing processes:', retryMessage);
               dialog.showErrorBox(
                 i18n.t('Failed to start'),
@@ -1569,10 +1288,12 @@ function startElectron() {
             }
           } else {
             // User chose to quit
+            rejectBackendStartup(error instanceof Error ? error : new Error(message));
             mainWindow.close();
           }
         } else {
           // No Headlamp processes found, but still can't find a port
+          rejectBackendStartup(error instanceof Error ? error : new Error(message));
           dialog.showErrorBox(
             i18n.t('No available ports'),
             i18n.t(
@@ -1591,15 +1312,55 @@ function startElectron() {
     const withMargin = await isWSL();
     const { width, height } = windowSize(screen.getPrimaryDisplay().workAreaSize, withMargin);
 
+    // Flush any pending debounced zoom save before reading so reopening the
+    // window immediately after a zoom change reads the latest factor.
+    flushZoomFactorSave();
+
+    // Load before constructing the window so no await sits between window
+    // creation and the 'closed' handler; closing during the read would
+    // otherwise leave a destroyed window that later loadURL/menu calls throw on.
+    cachedZoom = await loadZoomFactor(ZOOM_FILE_PATH);
     mainWindow = new BrowserWindow({
       width,
       height,
       webPreferences: {
         nodeIntegration: false,
         contextIsolation: true,
+        sandbox: true,
         preload: `${__dirname}/preload.js`,
       },
     });
+    const privatePluginCapabilities = setupRunCmdHandlers(
+      mainWindow,
+      ipcMain,
+      productPluginCommandPolicy,
+      startUrl,
+      undefined,
+      isDev,
+      areDevelopmentPluginsEnabled
+    );
+    setupClusterRegistrationHandler(
+      mainWindow,
+      ipcMain,
+      privatePluginCapabilities?.authorizeClusterRegistration,
+      appBuildManifest,
+      isDev ? path.join(__dirname, '..', 'resources') : process.resourcesPath,
+      startUrl
+    );
+    // Register after command capabilities (absent authorization denies every
+    // request) and before the protocol handler can become ready for this window.
+    setupGitHubOAuth({
+      mainWindow,
+      trustedStartUrl: startUrl,
+      protocolScheme,
+      config: appBuildManifest.githubOAuth,
+      isDev,
+      authorizeGitHubOAuth: privatePluginCapabilities?.authorizeGitHubOAuth,
+      isGitHubOAuthCapabilityLive: privatePluginCapabilities?.isGitHubOAuthCapabilityLive,
+    });
+    protocolHandler.attachToWebContents(mainWindow.webContents);
+
+    applyZoom();
 
     // Load the frontend
     mainWindow.loadURL(startUrl);
@@ -1607,12 +1368,15 @@ function startElectron() {
     setMenu(mainWindow, currentMenu);
 
     mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-      // allow all urls starting with app startUrl to open in electron
-      if (url.startsWith(startUrl)) {
+      // allow urls belonging to the app's own frontend to open in electron
+      if (isAppUrl(url, startUrl)) {
         return { action: 'allow' };
       }
-      // otherwise open url in a browser and prevent default
-      shell.openExternal(url);
+      // otherwise open url in a browser and prevent default, but only for
+      // safe schemes; renderer-supplied custom schemes never reach the OS.
+      if (isSafeExternalUrl(url)) {
+        shell.openExternal(url);
+      }
       return { action: 'deny' };
     });
 
@@ -1629,18 +1393,37 @@ function startElectron() {
       }
     });
 
-    mainWindow.webContents.on('did-finish-load', async () => {
-      const startZoom = await loadZoomFactor();
-      if (startZoom !== 1.0) {
-        setZoom(startZoom);
+    mainWindow.webContents.on('did-finish-load', () => {
+      scheduleApplyZoom(true);
+    });
+
+    mainWindow.webContents.on('did-frame-finish-load', (_event, isMainFrame) => {
+      if (isMainFrame) {
+        scheduleApplyZoom(true);
+      }
+    });
+
+    mainWindow.webContents.on('zoom-changed', (_event, zoomDirection) => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return;
+      }
+      const wc = mainWindow.webContents;
+      if (!wc || wc.isDestroyed()) {
+        return;
       }
 
-      // Inject the backend port into the window object
-      mainWindow?.webContents.executeJavaScript(`window.headlampBackendPort = ${actualPort};`);
+      const delta = zoomDirection === 'in' ? 0.1 : -0.1;
+      adjustZoom(delta);
     });
+
+    // Electron can visually reset zoom after SPA navigation or when the window regains focus.
+    mainWindow.on('focus', () => scheduleApplyZoom(true));
+    mainWindow.on('show', () => scheduleApplyZoom(true));
 
     mainWindow.webContents.on('dom-ready', () => {
       const defaultMenu = getDefaultAppMenu();
+      loadFullMenu = false;
+      setMenu(mainWindow, defaultMenu);
       const currentMenu = JSON.parse(JSON.stringify(defaultMenu));
       mainWindow?.webContents.send('currentMenu', currentMenu);
     });
@@ -1656,13 +1439,15 @@ function startElectron() {
     });
 
     mainWindow.on('closed', () => {
+      cleanupGitHubOAuth();
       mainWindow = null;
     });
 
-    // Workaround to cookies to be saved, since file:// protocal and localhost:port
-    // are treated as a cross site request.
+    // Work around cookies not being saved because file:// and the backend origin
+    // are treated as a cross-site request.
     mainWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
-      if (details.url.startsWith(`http://localhost:${actualPort}`)) {
+      const backendOrigin = `http://${INTERNAL_BACKEND_HOST}:${actualPort}`;
+      if (details.url === backendOrigin || details.url.startsWith(`${backendOrigin}/`)) {
         callback({
           responseHeaders: {
             ...details.responseHeaders,
@@ -1677,55 +1462,19 @@ function startElectron() {
       }
     });
 
-    // Force Single Instance Application
-    const gotTheLock = app.requestSingleInstanceLock();
-    if (gotTheLock) {
-      app.on('second-instance', () => {
-        // Someone tried to run a second instance, we should focus our window.
-        if (mainWindow) {
-          if (mainWindow.isMinimized()) mainWindow.restore();
-          mainWindow.focus();
-        }
-      });
-    } else {
-      app.quit();
-      return;
-    }
-
     /*
     if a library is trying to open a url other than app url in electron take it
     to the default browser
     */
     mainWindow.webContents.on('will-navigate', (event, encodedUrl) => {
-      const url = decodeURI(encodedUrl);
-      if (url.startsWith(startUrl)) {
+      if (isAppUrl(encodedUrl, startUrl)) {
         return;
       }
       event.preventDefault();
-      shell.openExternal(url);
-    });
-
-    app.on('open-url', (event, url) => {
-      mainWindow?.focus();
-      let urlObj;
-      try {
-        urlObj = new URL(url);
-      } catch (e) {
-        dialog.showErrorBox(
-          i18n.t('Invalid URL'),
-          i18n.t('Application opened with an invalid URL: {{ url }}', { url })
-        );
-        return;
+      // Only safe schemes reach the OS shell opener.
+      if (isSafeExternalUrl(encodedUrl)) {
+        shell.openExternal(encodedUrl);
       }
-
-      const urlParam = urlObj.hostname;
-      let baseUrl = startUrl;
-      // this check helps us to avoid adding multiple / to the startUrl when appending the incoming url to it
-      if (baseUrl.endsWith('/')) {
-        baseUrl = baseUrl.slice(0, startUrl.length - 1);
-      }
-      // load the index.html from build and route to the hostname received in the protocol handler url
-      mainWindow?.loadURL(baseUrl + '#' + urlParam + urlObj.search);
     });
 
     i18n.on('languageChanged', () => {
@@ -1733,21 +1482,48 @@ function startElectron() {
       setMenu(mainWindow, currentMenu);
     });
 
-    ipcMain.on('appConfig', () => {
-      mainWindow?.webContents.send('appConfig', {
+    ipcMain.handle('oidc-logout', async (event, cluster: unknown) => {
+      if (!mainWindow || !isFromMainWindowFrame(event, mainWindow)) {
+        throw new Error('OIDC logout IPC request rejected');
+      }
+      const { openOIDCLogout } = await import('./oidcLogout');
+      await openOIDCLogout(
+        mainWindow,
+        `http://${INTERNAL_BACKEND_HOST}:${actualPort}`,
+        backendToken,
+        cluster
+      );
+    });
+
+    ipcMain.on('appConfig', event => {
+      if (!isFromMainWindowFrame(event, mainWindow)) {
+        return;
+      }
+      event.sender.send('appConfig', {
         checkForUpdates: shouldCheckForUpdates,
         appVersion,
+        protocolScheme,
       });
     });
 
-    ipcMain.on('pluginsLoaded', () => {
+    ipcMain.handle('get-legal-documents', () =>
+      legalDocuments.map(({ id, title }) => ({ id, title }))
+    );
+    ipcMain.handle('get-legal-document', (_event, id: unknown) =>
+      readLegalDocument(legalDocumentsResourcePath, legalDocuments, id)
+    );
+
+    ipcMain.on('pluginsLoaded', event => {
+      if (!isFromMainWindowFrame(event, mainWindow)) {
+        return;
+      }
       loadFullMenu = true;
       console.info('Plugins are loaded. Loading full menu.');
       setMenu(mainWindow, currentMenu);
     });
 
     ipcMain.on('setMenu', (event: IpcMainEvent, menus: any) => {
-      if (!mainWindow) {
+      if (!mainWindow || !isFromMainWindowFrame(event, mainWindow)) {
         return;
       }
 
@@ -1770,33 +1546,37 @@ function startElectron() {
     });
 
     ipcMain.on('locale', (event: IpcMainEvent, newLocale: string) => {
+      if (!isFromMainWindowFrame(event, mainWindow)) {
+        return;
+      }
       if (!!newLocale && i18n.language !== newLocale) {
         i18n.changeLanguage(newLocale);
       }
     });
 
-    ipcMain.on('request-backend-token', () => {
-      mainWindow?.webContents.send('backend-token', backendToken);
-    });
-
-    ipcMain.on('request-backend-port', () => {
-      mainWindow?.webContents.send('backend-port', actualPort);
-    });
-
-    ipcMain.on('request-tray-icon', () => {
-      mainWindow?.webContents.send('tray-icon', isTrayIconEnabled());
+    ipcMain.on('request-tray-icon', event => {
+      if (!isFromMainWindowFrame(event, mainWindow)) {
+        return;
+      }
+      event.sender.send('tray-icon', isTrayIconEnabled());
     });
 
     ipcMain.on('set-tray-icon', (event: IpcMainEvent, enabled: boolean) => {
-      if (typeof enabled !== 'boolean') {
+      if (!isFromMainWindowFrame(event, mainWindow) || typeof enabled !== 'boolean') {
         return;
       }
       applyTrayIconSetting(enabled);
     });
 
-    setupRunCmdHandlers(mainWindow, ipcMain);
+    setupDevelopmentPluginsHandlers(mainWindow, ipcMain, startUrl);
 
-    new PluginManagerEventListeners().setupEventHandlers();
+    setupSecureStorageHandlers(mainWindow, startUrl);
+
+    new PluginManagerEventListeners(mainWindow, {
+      isAuthorizedEvent: event => isFromMainWindowFrame(event, mainWindow),
+      shippedDir: path.join(__dirname, '.plugins'),
+      ensureCertificatesFn: ensureCertificates,
+    }).setupEventHandlers();
 
     // Handle opening plugin folder in file explorer
     ipcMain.on(
@@ -1805,33 +1585,65 @@ function startElectron() {
         event: IpcMainEvent,
         pluginInfo: { folderName: string; type: 'development' | 'user' | 'shipped' }
       ) => {
-        let folderPath: string | null = null;
+        if (!isFromMainWindowFrame(event, mainWindow)) {
+          return;
+        }
+
+        // The IPC payload comes from the renderer and isn't trusted.
+        if (!pluginInfo || typeof pluginInfo.folderName !== 'string') {
+          return;
+        }
+
+        let baseDir: string | null = null;
 
         if (pluginInfo.type === 'user') {
-          folderPath = path.join(defaultUserPluginsDir(), pluginInfo.folderName);
+          baseDir = defaultUserPluginsDir();
         } else if (pluginInfo.type === 'development') {
-          folderPath = path.join(defaultPluginsDir(), pluginInfo.folderName);
+          baseDir = defaultPluginsDir();
         } else if (pluginInfo.type === 'shipped') {
-          folderPath = path.join(process.resourcesPath, '.plugins', pluginInfo.folderName);
+          baseDir = path.join(process.resourcesPath, '.plugins');
         }
 
-        if (folderPath) {
-          shell.openPath(folderPath).catch((err: Error) => {
-            console.error('Failed to open plugin folder:', err);
-          });
+        if (!baseDir) {
+          return;
         }
+
+        const folderPath = path.join(baseDir, pluginInfo.folderName);
+
+        // pluginInfo.folderName comes from the renderer and isn't trusted, so
+        // make sure the resolved path still lives inside the expected plugin
+        // directory before revealing it. Without this, a folderName like
+        // "../../../../etc" resolves outside baseDir entirely, and the reveal
+        // would point a file manager window at an arbitrary location.
+        if (!isPathWithinDirectory(baseDir, folderPath)) {
+          console.error(`Refusing to open plugin folder outside of ${baseDir}: ${folderPath}`);
+          return;
+        }
+
+        // Staying inside the plugins directory is not enough: a folderName like
+        // "some-plugin/bin/tool.exe" resolves to a file in there, and revealing
+        // a file selects it inside its parent folder rather than opening the
+        // plugin's own. This channel reveals plugin folders, so refuse anything
+        // that is not an existing directory.
+        if (!isExistingDirectory(folderPath)) {
+          console.error(`Refusing to open plugin path that is not a directory: ${folderPath}`);
+          return;
+        }
+
+        // Reveal the plugin directory in the OS file manager without opening or launching it.
+        shell.showItemInFolder(folderPath);
       }
     );
 
     // Also add bundled plugin bin directories to PATH
     const bundledPlugins = path.join(process.resourcesPath, '.plugins');
-    const bundledPluginBinDirs = getPluginBinDirectories(bundledPlugins);
+    const bundledPluginBinDirs = getPluginBinDirectories(bundledPlugins, 'bundled');
     if (bundledPluginBinDirs.length > 0) {
       addToPath(bundledPluginBinDirs, 'bundled plugin');
     }
 
     // Add the installed plugins as well
-    const userPluginBinDirs = getPluginBinDirectories(defaultUserPluginsDir());
+    const userPluginBinDirs = getPluginBinDirectories(defaultUserPluginsDir(), 'user');
     if (userPluginBinDirs.length > 0) {
       addToPath(userPluginBinDirs, 'userPluginBinDirs plugin');
     }
@@ -1839,26 +1651,14 @@ function startElectron() {
     if (ENABLE_MCP) {
       const configPath = path.join(app.getPath('userData'), 'mcp-tools-config.json');
       const settingsPath = path.join(app.getPath('userData'), 'mcp-tools-settings.json');
-      mcpClient = new MCPClient(configPath, settingsPath);
+      mcpClient = new MCPClient(configPath, settingsPath, ensureCertificates, startUrl);
       await mcpClient.initialize();
       mcpClient.setMainWindow(mainWindow);
     }
   }
 
-  if (disableGPU) {
-    console.info('Disabling GPU hardware acceleration. Reason: related flag is set.');
-  } else if (
-    disableGPU === undefined &&
-    process.platform === 'linux' &&
-    ['arm', 'arm64'].includes(process.arch)
-  ) {
-    console.info(
-      'Disabling GPU hardware acceleration. Reason: known graphical issues in Linux on ARM (use --disable-gpu=false to force it if needed).'
-    );
-    disableGPU = true;
-  }
-
-  if (disableGPU) {
+  if (waitForWindowsVMDetection(windowsVMDetection)) {
+    console.info('Disabling GPU hardware acceleration. Reason: running in a Windows VM.');
     app.disableHardwareAcceleration();
   }
 
@@ -1868,7 +1668,9 @@ function startElectron() {
       createWindow,
       getBackendPort: () => actualPort,
       getMainWindow: () => mainWindow,
+      isBackendAvailable: () => backendCredentialsAvailable,
       isDev,
+      trayIcon: productMetadata?.trayIcon,
       quit: () => {
         isQuitting = true;
         app.quit();
@@ -1891,13 +1693,38 @@ function startElectron() {
     }
   }
 
+  /**
+   * Starts the backend and application window in the required order.
+   *
+   * @returns A promise that resolves after the backend and window are ready.
+   */
+  let startupPromise: Promise<void> | null = null;
+
+  function startBackendAndWindow(): Promise<void> {
+    if (!startupPromise) {
+      startupPromise = (async () => {
+        if (useExternalServer) {
+          await startServerIfNeeded();
+          await createWindow();
+          return;
+        }
+
+        await Promise.all([startServerIfNeeded(), createWindow()]);
+      })().finally(() => {
+        startupPromise = null;
+      });
+    }
+
+    return startupPromise;
+  }
+
   app.on('ready', async () => {
-    await Promise.all([startServerIfNeeded(), createWindow()]);
+    await startBackendAndWindow();
     hasTray = createHeadlampTray(buildTrayOptions());
   });
   app.on('activate', async function () {
-    if (mainWindow === null) {
-      await Promise.all([startServerIfNeeded(), createWindow()]);
+    if (!mainWindow) {
+      await startBackendAndWindow();
     }
   });
 
@@ -1907,25 +1734,35 @@ function startElectron() {
     }
   });
 
-  app.once('before-quit', async () => {
-    isQuitting = true;
-    cleanupHeadlampTray();
-    hasTray = false;
-    saveZoomFactor(cachedZoom);
-    i18n.off('languageChanged');
-    if (mainWindow) {
-      mainWindow.removeAllListeners('close');
-    }
-
-    if (mcpClient) {
-      try {
-        await mcpClient.cleanup();
-        mcpClient = null;
-      } catch (err) {
-        console.error('Failed to clean up mcpClient:', err);
+  const beforeQuit = createBeforeQuitHandler(
+    async () => {
+      isQuitting = true;
+      // Persist any zoom change still waiting on the debounced save.
+      flushZoomFactorSave();
+      cleanupGitHubOAuth();
+      cleanupHeadlampTray();
+      hasTray = false;
+      i18n.off('languageChanged');
+      if (mainWindow) {
+        mainWindow.removeAllListeners('close');
       }
-    }
-  });
+
+      const cleanupMcp = async () => {
+        if (!mcpClient) {
+          return;
+        }
+        try {
+          await mcpClient.cleanup();
+          mcpClient = null;
+        } catch (err) {
+          console.error('Failed to clean up mcpClient:', err);
+        }
+      };
+      await Promise.all([killAllProxies(), cleanupMcp()]);
+    },
+    () => app.quit()
+  );
+  app.on('before-quit', beforeQuit);
 }
 
 if (!isRunningScript) {
@@ -1936,31 +1773,16 @@ if (!isRunningScript) {
  * add some error handlers to the serverProcess.
  * @param  {ChildProcess} serverProcess to attach the error handlers to.
  */
-function attachServerEventHandlers(serverProcess: ChildProcessWithoutNullStreams) {
-  serverProcess.on('error', err => {
+function attachServerEventHandlers(startedServerProcess: ChildProcessWithoutNullStreams) {
+  startedServerProcess.on('error', err => {
     console.error(`server process failed to start: ${err}`);
   });
 
-  const extractPortFromOutput = (data: Buffer) => {
-    const output = data.toString();
-    const portMatch = output.match(/Listen address:.*:(\d+)/);
-    if (portMatch && portMatch[1]) {
-      actualPort = parseInt(portMatch[1], 10);
-      console.info(`Backend server listening on port: ${actualPort}`);
-
-      // Update the environment variable for the frontend
-      if (mainWindow) {
-        mainWindow.webContents.executeJavaScript(`window.headlampBackendPort = ${actualPort};`);
-      }
-    }
-  };
-
-  serverProcess.stdout.on('data', data => {
+  startedServerProcess.stdout.on('data', data => {
     console.info(`server process stdout: ${data}`);
-    extractPortFromOutput(data);
   });
 
-  serverProcess.stderr.on('data', data => {
+  startedServerProcess.stderr.on('data', data => {
     const sterrMessage = `server process stderr: ${data}`;
     if (data && data.indexOf && data.indexOf('Requesting') !== -1) {
       // The server prints out urls it's getting, which aren't errors.
@@ -1968,10 +1790,20 @@ function attachServerEventHandlers(serverProcess: ChildProcessWithoutNullStreams
     } else {
       console.error(sterrMessage);
     }
-    extractPortFromOutput(data);
   });
 
-  serverProcess.on('close', (code, signal) => {
+  startedServerProcess.on('exit', () => {
+    if (serverProcess !== startedServerProcess || !readyServerProcesses.has(startedServerProcess)) {
+      return;
+    }
+    backendCredentialsAvailable = false;
+    resetBackendReady();
+    if (!intentionalQuit && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('backend-unavailable');
+    }
+  });
+
+  startedServerProcess.on('close', (code, signal) => {
     const closeMessage = `server process process exited with code:${code} signal:${signal}`;
     if (!intentionalQuit) {
       // @todo: message mainWindow, or loadURL to an error url?
@@ -1979,19 +1811,24 @@ function attachServerEventHandlers(serverProcess: ChildProcessWithoutNullStreams
     } else {
       console.info(closeMessage);
     }
-    serverProcessQuit = true;
+    if (serverProcess === startedServerProcess) {
+      serverProcessQuit = true;
+    }
   });
 }
 
 if (isHeadlessMode) {
-  startServer(['-html-static-dir', path.join(process.resourcesPath, './frontend')]).then(
-    serverProcess => {
+  startServer(['-html-static-dir', path.join(process.resourcesPath, './frontend')])
+    .then(serverProcess => {
       attachServerEventHandlers(serverProcess);
 
       // Give 1s for backend to start
       setTimeout(() => shell.openExternal(`http://localhost:${actualPort}`), 1000);
-    }
-  );
+    })
+    .catch(error => {
+      console.error('Failed to start headless server:', error);
+      app.exit(1);
+    });
 } else {
   if (!isRunningScript) {
     startElectron();

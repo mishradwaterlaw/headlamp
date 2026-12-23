@@ -1,0 +1,22 @@
+# Helm values for Headlamp.
+#
+# Headlamp does not participate in the OIDC flow; OAuth2-Proxy handles auth
+# and forwards an Authorization: Bearer <id_token> header to Headlamp.
+# In these scripts the API server has no oidc-* flags, so K8s access runs
+# under Headlamp's in-cluster ServiceAccount (id_token not validated).
+#
+# OAuth2-Proxy authenticates every browser request before it reaches Headlamp.
+# The local demo then uses Headlamp's ServiceAccount for Kubernetes API access;
+# it does not demonstrate per-user Kubernetes RBAC.
+config:
+  unsafeUseServiceAccountToken: true
+
+clusterRoleBinding:
+  # This demo uses Headlamp's ServiceAccount-token mode, so explicitly grant
+  # the read-only view role used by its Kubernetes requests.
+  create: true
+  clusterRoleName: view
+
+service:
+  type: ClusterIP
+  port: 80

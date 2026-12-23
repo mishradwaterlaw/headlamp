@@ -14,15 +14,18 @@
  * limitations under the License.
  */
 
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import React from 'react';
 import { labelSelectorToQuery } from '../../../lib/k8s';
 import Deployment from '../../../lib/k8s/deployment';
 import Job from '../../../lib/k8s/job';
+import JobSet from '../../../lib/k8s/jobSet';
+import LeaderWorkerSet from '../../../lib/k8s/leaderWorkerSet';
 import Pod from '../../../lib/k8s/pod';
 import StatefulSet from '../../../lib/k8s/statefulSet';
 import { TestContext } from '../../../test';
-import { launchWorkloadLogs, LogsButton } from './LogsButton';
+import { useLocalStorageState } from '../../globalSearch/useLocalStorageState';
+import { launchWorkloadLogs, LogsButton, WorkloadLogs } from './LogsButton';
 
 const {
   MockKubeObject,
@@ -34,10 +37,12 @@ const {
 } = vi.hoisted(() => {
   class MockKubeObject {
     jsonData: any;
+    _clusterName: string;
     static kind = '';
     static apiGroupName = '';
-    constructor(data: any) {
+    constructor(data: any, cluster = '') {
       this.jsonData = data;
+      this._clusterName = cluster;
     }
     get kind() {
       return this.jsonData?.kind;
@@ -58,7 +63,7 @@ const {
       return this.jsonData?.status;
     }
     get cluster() {
-      return '';
+      return this._clusterName;
     }
     getName() {
       return this.jsonData?.metadata?.name ?? '';
@@ -124,6 +129,24 @@ vi.mock('../../../lib/k8s/job', () => {
   return { default: Job, __esModule: true };
 });
 
+vi.mock('../../../lib/k8s/jobSet', () => {
+  class JobSet extends MockKubeObject {
+    static kind = 'JobSet';
+  }
+  return { default: JobSet, __esModule: true };
+});
+
+vi.mock('../../../lib/k8s/leaderWorkerSet', () => {
+  class LeaderWorkerSet extends MockKubeObject {
+    static kind = 'LeaderWorkerSet';
+  }
+  return {
+    default: LeaderWorkerSet,
+    LEADER_WORKER_SET_NAME_LABEL: 'leaderworkerset.sigs.k8s.io/name',
+    __esModule: true,
+  };
+});
+
 // launchWorkloadLogs calls i18next's t() directly (outside any React tree), so
 // without this mock it resolves against an uninitialized i18next instance and
 // returns undefined instead of the interpolated string. Keep everything else
@@ -177,7 +200,14 @@ vi.mock('../LogViewer', () => ({
         };
       }
     }, [xtermRef]);
-    return <div data-testid="mock-log-viewer">{props.topActions}</div>;
+    return (
+      <div data-testid="mock-log-viewer">
+        {props.topActions}
+        {props.showReconnectButton && (
+          <button onClick={props.handleReconnect}>Reconnect test stream</button>
+        )}
+      </div>
+    );
   },
 }));
 
@@ -253,6 +283,7 @@ describe('LogsButton', () => {
 
   afterEach(() => {
     Pod.prototype.getLogs = originalGetLogs;
+    localStorage.clear();
   });
 
   it('renders the logs button for a Deployment', () => {
@@ -261,7 +292,7 @@ describe('LogsButton', () => {
         <LogsButton item={new Deployment(deploymentData as any)} />
       </TestContext>
     );
-    expect(screen.getByLabelText('translation|Show logs')).toBeInTheDocument();
+    expect(screen.getByLabelText('Show logs')).toBeInTheDocument();
   });
 
   it('renders the logs button for a StatefulSet', () => {
@@ -270,7 +301,26 @@ describe('LogsButton', () => {
         <LogsButton item={new StatefulSet(statefulSetData as any)} />
       </TestContext>
     );
-    expect(screen.getByLabelText('translation|Show logs')).toBeInTheDocument();
+    expect(screen.getByLabelText('Show logs')).toBeInTheDocument();
+  });
+
+  it('does not render the logs button without a loggable workload', () => {
+    const { rerender } = render(
+      <TestContext>
+        <LogsButton item={null} />
+      </TestContext>
+    );
+
+    expect(screen.queryByLabelText('Show logs')).not.toBeInTheDocument();
+
+    const unknownItem = new MockKubeObject({ kind: 'Unknown', metadata: { name: 'unknown' } });
+    rerender(
+      <TestContext>
+        <LogsButton item={unknownItem as any} />
+      </TestContext>
+    );
+
+    expect(screen.queryByLabelText('Show logs')).not.toBeInTheDocument();
   });
 
   it('uses the Job spec.selector when launching logs for a Job', async () => {
@@ -282,7 +332,7 @@ describe('LogsButton', () => {
       </TestContext>
     );
 
-    const button = screen.getByLabelText('translation|Show logs');
+    const button = screen.getByLabelText('Show logs');
     expect(button).toBeInTheDocument();
     fireEvent.click(button);
 
@@ -324,7 +374,7 @@ describe('LogsButton', () => {
       </TestContext>
     );
 
-    const button = screen.getByLabelText('translation|Show logs');
+    const button = screen.getByLabelText('Show logs');
     fireEvent.click(button);
 
     const activityContent = mockActivityLaunch.mock.calls[0][0].content;
@@ -345,13 +395,136 @@ describe('LogsButton', () => {
     expect(vi.mocked(labelSelectorToQuery)).not.toHaveBeenCalled();
   });
 
+  // Neither kind has a pod selector, so their pods are found by the label their
+  // controllers set to the set's name.
+  it.each([
+    ['JobSet', JobSet, 'jobset.sigs.k8s.io/jobset-name=training'],
+    ['LeaderWorkerSet', LeaderWorkerSet, 'leaderworkerset.sigs.k8s.io/name=training'],
+  ])('lists the pods of a %s by its name label', async (kind, WorkloadClass, labelSelector) => {
+    mockClusterFetch.mockResolvedValue({ json: async () => ({ items: [mockPodData] }) });
+
+    render(
+      <TestContext>
+        <LogsButton
+          item={
+            new WorkloadClass({
+              kind,
+              metadata: { name: 'training', namespace: 'default', uid: `${kind}-123` },
+              spec: {},
+              status: {},
+            } as any)
+          }
+        />
+      </TestContext>
+    );
+    fireEvent.click(screen.getByLabelText('Show logs'));
+    render(<TestContext>{mockActivityLaunch.mock.calls[0][0].content}</TestContext>);
+
+    await waitFor(() => {
+      expect(mockClusterFetch).toHaveBeenCalledWith(
+        expect.stringContaining(`labelSelector=${encodeURIComponent(labelSelector)}`),
+        expect.anything()
+      );
+    });
+    expect(vi.mocked(labelSelectorToQuery)).not.toHaveBeenCalled();
+  });
+
+  describe('with pods that run different containers', () => {
+    // A leader worker set's leader and worker pods, like a job set's replicated jobs,
+    // can run different containers.
+    const leaderPod = {
+      ...mockPodData,
+      metadata: { name: 'leader', namespace: 'default', uid: 'leader' },
+      spec: { containers: [{ name: 'leader', image: 'busybox' }] },
+    };
+    const workerPod = {
+      ...mockPodData,
+      metadata: { name: 'worker', namespace: 'default', uid: 'worker' },
+      spec: { containers: [{ name: 'worker', image: 'busybox' }] },
+    };
+    let streams: Array<[string, string]>;
+    let previousStreams: Array<[string, string]>;
+
+    async function openLogs(pods: object[] = [leaderPod, workerPod]) {
+      mockClusterFetch.mockResolvedValue({ json: async () => ({ items: pods }) });
+      streams = [];
+      previousStreams = [];
+      Pod.prototype.getLogs = vi.fn(function (
+        this: Pod,
+        container: string,
+        _onLogs: unknown,
+        options: { showPrevious?: boolean }
+      ) {
+        (options.showPrevious ? previousStreams : streams).push([this.getName(), container]);
+        return () => {};
+      }) as any;
+
+      render(
+        <TestContext>
+          <LogsButton
+            item={
+              new LeaderWorkerSet({
+                kind: 'LeaderWorkerSet',
+                metadata: { name: 'serving', namespace: 'default', uid: 'lws-123' },
+                spec: {},
+                status: {},
+              } as any)
+            }
+          />
+        </TestContext>
+      );
+      fireEvent.click(screen.getByLabelText('Show logs'));
+      render(<TestContext>{mockActivityLaunch.mock.calls[0][0].content}</TestContext>);
+      await waitFor(() => expect(streams.length).toBeGreaterThan(0));
+    }
+
+    it('streams all pods only from those that run the selected container', async () => {
+      await openLogs();
+
+      expect(streams).toEqual([['leader', 'leader']]);
+
+      fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Container' }));
+      fireEvent.click(await screen.findByRole('option', { name: 'worker' }));
+
+      await waitFor(() => expect(streams).toContainEqual(['worker', 'worker']));
+      expect(streams).not.toContainEqual(['leader', 'worker']);
+    });
+
+    it('offers the previous logs of a container that a pod other than the first restarted', async () => {
+      const restartedWorkerPod = {
+        ...workerPod,
+        metadata: { name: 'restarted-worker', namespace: 'default', uid: 'restarted-worker' },
+        status: { phase: 'Running', containerStatuses: [{ name: 'worker', restartCount: 1 }] },
+      };
+      await openLogs([leaderPod, workerPod, restartedWorkerPod]);
+
+      fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Container' }));
+      fireEvent.click(await screen.findByRole('option', { name: 'worker (Restarted)' }));
+      const previousSwitch = await screen.findByRole('checkbox', { name: 'Show previous' });
+      expect(previousSwitch).toBeEnabled();
+      fireEvent.click(previousSwitch);
+
+      await waitFor(() => expect(previousStreams).toContainEqual(['restarted-worker', 'worker']));
+    });
+
+    it("switches to the selected pod's container when it lacks the selected one", async () => {
+      await openLogs();
+      streams.length = 0;
+
+      fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Select Pod' }));
+      fireEvent.click(await screen.findByRole('option', { name: 'worker' }));
+
+      await waitFor(() => expect(streams).toEqual([['worker', 'worker']]));
+    });
+  });
+
   it('launches activity with correct metadata on click', () => {
     render(
       <TestContext>
         <LogsButton item={new Deployment(deploymentData as any)} />
       </TestContext>
     );
-    fireEvent.click(screen.getByLabelText('translation|Show logs'));
+    fireEvent.click(screen.getByLabelText('Show logs'));
     expect(mockActivityLaunch).toHaveBeenCalledWith(
       expect.objectContaining({
         id: 'logs-dep-123',
@@ -367,7 +540,7 @@ describe('LogsButton', () => {
         <LogsButton item={new Deployment(deploymentData as any)} />
       </TestContext>
     );
-    fireEvent.click(screen.getByLabelText('translation|Show logs'));
+    fireEvent.click(screen.getByLabelText('Show logs'));
     const activityContent = mockActivityLaunch.mock.calls[0][0].content;
     render(<TestContext>{activityContent}</TestContext>);
 
@@ -379,11 +552,352 @@ describe('LogsButton', () => {
     });
   });
 
+  it('shows an error when the workload has no label selector', async () => {
+    vi.mocked(labelSelectorToQuery).mockReturnValueOnce('');
+
+    render(
+      <TestContext>
+        <LogsButton item={new Deployment(deploymentData as any)} />
+      </TestContext>
+    );
+    fireEvent.click(screen.getByLabelText('Show logs'));
+    const activityContent = mockActivityLaunch.mock.calls[0][0].content;
+    render(<TestContext>{activityContent}</TestContext>);
+
+    await waitFor(() => {
+      expect(mockEnqueueSnackbar).toHaveBeenCalledWith(
+        expect.stringMatching(/Failed to fetch pods/i),
+        expect.objectContaining({ variant: 'error' })
+      );
+    });
+    expect(mockClusterFetch).not.toHaveBeenCalled();
+  });
+
+  it('shows an error for an invalid pods response', async () => {
+    mockClusterFetch.mockResolvedValue({ json: async () => ({}) });
+
+    render(
+      <TestContext>
+        <LogsButton item={new Deployment(deploymentData as any)} />
+      </TestContext>
+    );
+    fireEvent.click(screen.getByLabelText('Show logs'));
+    const activityContent = mockActivityLaunch.mock.calls[0][0].content;
+    render(<TestContext>{activityContent}</TestContext>);
+
+    await waitFor(() => {
+      expect(mockEnqueueSnackbar).toHaveBeenCalledWith(
+        expect.stringMatching(/Failed to fetch pods/i),
+        expect.objectContaining({ variant: 'error' })
+      );
+    });
+    expect(mockClusterFetch).toHaveBeenCalledOnce();
+  });
+
+  it('shows an error when fetching related pods fails', async () => {
+    mockClusterFetch.mockRejectedValue(new Error('network unavailable'));
+
+    render(
+      <TestContext>
+        <LogsButton item={new Deployment(deploymentData as any)} />
+      </TestContext>
+    );
+    fireEvent.click(screen.getByLabelText('Show logs'));
+    const activityContent = mockActivityLaunch.mock.calls[0][0].content;
+    render(<TestContext>{activityContent}</TestContext>);
+
+    await waitFor(() => {
+      expect(mockEnqueueSnackbar).toHaveBeenCalledWith(
+        expect.stringMatching(/Failed to fetch pods/i),
+        expect.objectContaining({ variant: 'error' })
+      );
+    });
+    expect(mockClusterFetch).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['malformed JSON', '{'],
+    ['a non-array value', '"error"'],
+    ['an empty array', '[]'],
+    ['only unknown severities', '["verbose"]'],
+  ])('falls back to all severities for %s in storage', async (_case, storedValue) => {
+    localStorage.setItem('headlamp.logs.severityFilter', storedValue);
+    mockClusterFetch.mockResolvedValue({ json: async () => ({ items: [mockPodData] }) });
+
+    render(
+      <TestContext>
+        <LogsButton item={new Deployment(deploymentData as any)} />
+      </TestContext>
+    );
+    fireEvent.click(screen.getByLabelText('Show logs'));
+    const activityContent = mockActivityLaunch.mock.calls[0][0].content;
+    render(<TestContext>{activityContent}</TestContext>);
+
+    await waitFor(() => expect(screen.getByTestId('mock-log-viewer')).toBeInTheDocument());
+    expect(document.querySelectorAll('.MuiSelect-select')[4]).toHaveTextContent('All');
+  });
+
+  it('restores valid severities from storage', async () => {
+    localStorage.setItem('headlamp.logs.severityFilter', '["error","info","unknown"]');
+    mockClusterFetch.mockResolvedValue({ json: async () => ({ items: [mockPodData] }) });
+
+    render(
+      <TestContext>
+        <LogsButton item={new Deployment(deploymentData as any)} />
+      </TestContext>
+    );
+    fireEvent.click(screen.getByLabelText('Show logs'));
+    const activityContent = mockActivityLaunch.mock.calls[0][0].content;
+    render(<TestContext>{activityContent}</TestContext>);
+
+    await waitFor(() => expect(document.querySelectorAll('.MuiSelect-select')[4]).toBeTruthy());
+    expect(document.querySelectorAll('.MuiSelect-select')[4]).toHaveTextContent('ERROR, INFO');
+  });
+
   it('streams logs successfully', async () => {
+    const streamedClusters: string[] = [];
     mockClusterFetch.mockResolvedValue({
       json: async () => ({ items: [mockPodData] }),
     });
 
+    Pod.prototype.getLogs = vi.fn(function (this: Pod, ...args: any[]) {
+      streamedClusters.push(this.cluster);
+      const onLogs = args.find(arg => typeof arg === 'function');
+      onLogs({ logs: ['log line 1\n'] });
+      return () => {};
+    }) as any;
+
+    render(
+      <TestContext>
+        <LogsButton item={new Deployment(deploymentData as any, 'test-cluster')} />
+      </TestContext>
+    );
+    fireEvent.click(screen.getByLabelText('Show logs'));
+    const activityContent = mockActivityLaunch.mock.calls[0][0].content;
+    render(<TestContext>{activityContent}</TestContext>);
+
+    await waitFor(() => {
+      expect(mockXTermWrite).toHaveBeenCalledWith(expect.stringContaining('log line 1'));
+    });
+    expect(streamedClusters).toEqual(['test-cluster']);
+  });
+
+  it('streams a selected pod in chunks and ignores updates after unmount', async () => {
+    const requestAnimationFrameSpy = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation(callback => {
+        callback(0);
+        return 1;
+      });
+    mockClusterFetch.mockResolvedValue({
+      json: async () => ({ items: [mockPodData] }),
+    });
+
+    let onLogsCallback: any;
+    Pod.prototype.getLogs = vi.fn((...args: any[]) => {
+      onLogsCallback = args.find(arg => typeof arg === 'function');
+      return () => {};
+    }) as any;
+
+    render(
+      <TestContext>
+        <LogsButton item={new Deployment(deploymentData as any)} />
+      </TestContext>
+    );
+    fireEvent.click(screen.getByLabelText('Show logs'));
+    const activityContent = mockActivityLaunch.mock.calls[0][0].content;
+    const { unmount } = render(<TestContext>{activityContent}</TestContext>);
+
+    await waitFor(() => expect(document.querySelectorAll('.MuiSelect-select')[0]).toBeTruthy());
+    fireEvent.mouseDown(document.querySelectorAll('.MuiSelect-select')[0]);
+    fireEvent.click(await screen.findByText('test-pod-1'));
+    await waitFor(() => expect(onLogsCallback).toBeDefined());
+
+    act(() => {
+      onLogsCallback({ logs: Array.from({ length: 2500 }, (_, index) => `line ${index}\n`) });
+    });
+    expect(mockXTermWrite).toHaveBeenCalledWith(expect.stringContaining('line 999'));
+    expect(requestAnimationFrameSpy).toHaveBeenCalled();
+
+    // A batch larger than the chunk size has to be drained completely, even if the
+    // stream goes quiet right after it.
+    expect(mockXTermWrite).toHaveBeenCalledWith(expect.stringContaining('line 1000'));
+    expect(mockXTermWrite).toHaveBeenCalledWith(expect.stringContaining('line 2499'));
+
+    mockXTermWrite.mockClear();
+    unmount();
+    act(() => onLogsCallback({ logs: ['after unmount\n'] }));
+    expect(mockXTermWrite).not.toHaveBeenCalled();
+    requestAnimationFrameSpy.mockRestore();
+  });
+
+  it.each(['all pods', 'selected pod'])(
+    'restarts %s and clears the reconnect prompt',
+    async mode => {
+      mockClusterFetch.mockResolvedValue({
+        json: async () => ({ items: [mockPodData] }),
+      });
+
+      let onReconnectStop: (() => void) | undefined;
+      const cancels: Array<ReturnType<typeof vi.fn>> = [];
+      const getLogs = vi.spyOn(Pod.prototype, 'getLogs').mockImplementation((...args) => {
+        if (args.length === 3) {
+          onReconnectStop = args[2].onReconnectStop;
+        }
+        const cancel = vi.fn();
+        cancels.push(cancel);
+        return cancel;
+      });
+
+      render(
+        <TestContext>
+          <LogsButton item={new Deployment(deploymentData as any)} />
+        </TestContext>
+      );
+      fireEvent.click(screen.getByLabelText('Show logs'));
+      const activityContent = mockActivityLaunch.mock.calls[0][0].content;
+      render(<TestContext>{activityContent}</TestContext>);
+
+      await waitFor(() => expect(getLogs).toHaveBeenCalled());
+      if (mode === 'selected pod') {
+        const callsBefore = getLogs.mock.calls.length;
+        fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Select Pod' }));
+        fireEvent.click(await screen.findByRole('option', { name: 'test-pod-1' }));
+        await waitFor(() => expect(getLogs).toHaveBeenCalledTimes(callsBefore + 1));
+      }
+
+      fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Since' }));
+      fireEvent.click(await screen.findByRole('option', { name: 'Last 15 minutes' }));
+      await waitFor(() =>
+        expect(getLogs).toHaveBeenLastCalledWith(
+          'nginx',
+          expect.any(Function),
+          expect.objectContaining({ sinceSeconds: 900, follow: true })
+        )
+      );
+
+      const callsBeforeReconnect = getLogs.mock.calls.length;
+      const cancelPrevious = cancels[cancels.length - 1];
+      expect(cancelPrevious).not.toHaveBeenCalled();
+      mockXTermClear.mockClear();
+
+      act(() => onReconnectStop?.());
+      fireEvent.click(await screen.findByRole('button', { name: 'Reconnect test stream' }));
+
+      await waitFor(() => expect(getLogs).toHaveBeenCalledTimes(callsBeforeReconnect + 1));
+      expect(cancelPrevious).toHaveBeenCalledTimes(1);
+      expect(getLogs).toHaveBeenLastCalledWith(
+        'nginx',
+        expect.any(Function),
+        expect.objectContaining({ sinceSeconds: 900, follow: true })
+      );
+      expect(cancels[cancels.length - 1]).not.toHaveBeenCalled();
+      expect(mockXTermClear).toHaveBeenCalled();
+      expect(
+        screen.queryByRole('button', { name: 'Reconnect test stream' })
+      ).not.toBeInTheDocument();
+    }
+  );
+
+  it('updates stream options for a restarted container', async () => {
+    const restartedPod = {
+      ...mockPodData,
+      spec: {
+        containers: [
+          { name: 'nginx', image: 'nginx' },
+          { name: 'sidecar', image: 'busybox' },
+        ],
+      },
+      status: {
+        ...mockPodData.status,
+        containerStatuses: [
+          { name: 'nginx', restartCount: 1 },
+          { name: 'sidecar', restartCount: 0 },
+        ],
+      },
+    };
+    mockClusterFetch.mockResolvedValue({ json: async () => ({ items: [restartedPod] }) });
+    Pod.prototype.getLogs = vi.fn(() => () => {}) as any;
+
+    render(
+      <TestContext>
+        <LogsButton item={new Deployment(deploymentData as any)} />
+      </TestContext>
+    );
+    fireEvent.click(screen.getByLabelText('Show logs'));
+    const activityContent = mockActivityLaunch.mock.calls[0][0].content;
+    render(<TestContext>{activityContent}</TestContext>);
+
+    const previousSwitch = await screen.findByRole('checkbox', {
+      name: 'Show previous',
+    });
+    expect(previousSwitch).toBeEnabled();
+    fireEvent.click(previousSwitch);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Timestamps' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Follow' }));
+
+    const selects = document.querySelectorAll('.MuiSelect-select');
+    fireEvent.mouseDown(selects[2]);
+    fireEvent.click(await screen.findByText('1000'));
+    fireEvent.mouseDown(document.querySelectorAll('.MuiSelect-select')[1]);
+    fireEvent.click(await screen.findByText('sidecar'));
+
+    await waitFor(() => {
+      expect(Pod.prototype.getLogs).toHaveBeenLastCalledWith(
+        'sidecar',
+        expect.any(Function),
+        expect.objectContaining({
+          tailLines: 1000,
+          showPrevious: true,
+          showTimestamps: false,
+          follow: false,
+        })
+      );
+    });
+  });
+
+  it('refetches a selected pod with the selected Since window', async () => {
+    mockClusterFetch.mockResolvedValue({ json: async () => ({ items: [mockPodData] }) });
+    Pod.prototype.getLogs = vi.fn(() => () => {}) as any;
+
+    render(
+      <TestContext>
+        <LogsButton item={new Deployment(deploymentData as any)} />
+      </TestContext>
+    );
+    fireEvent.click(screen.getByLabelText('Show logs'));
+    const activityContent = mockActivityLaunch.mock.calls[0][0].content;
+    render(<TestContext>{activityContent}</TestContext>);
+
+    const getLogsMock = vi.mocked(Pod.prototype.getLogs);
+    await waitFor(() => expect(getLogsMock).toHaveBeenCalled());
+    getLogsMock.mockClear();
+
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Select Pod' }));
+    fireEvent.click(await screen.findByRole('option', { name: 'test-pod-1' }));
+    await waitFor(() => {
+      expect(getLogsMock).toHaveBeenLastCalledWith(
+        'nginx',
+        expect.any(Function),
+        expect.objectContaining({ sinceSeconds: undefined })
+      );
+    });
+    getLogsMock.mockClear();
+
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Since' }));
+    fireEvent.click(await screen.findByRole('option', { name: 'Last 15 minutes' }));
+
+    await waitFor(() => {
+      expect(getLogsMock).toHaveBeenLastCalledWith(
+        'nginx',
+        expect.any(Function),
+        expect.objectContaining({ sinceSeconds: 900, follow: true, showPrevious: false })
+      );
+    });
+  });
+
+  it('refetches the selected Since window when logs are populated and Follow is off', async () => {
+    mockClusterFetch.mockResolvedValue({ json: async () => ({ items: [mockPodData] }) });
     Pod.prototype.getLogs = vi.fn((...args: any[]) => {
       const onLogs = args.find(arg => typeof arg === 'function');
       onLogs({ logs: ['log line 1\n'] });
@@ -395,13 +909,28 @@ describe('LogsButton', () => {
         <LogsButton item={new Deployment(deploymentData as any)} />
       </TestContext>
     );
-    fireEvent.click(screen.getByLabelText('translation|Show logs'));
+    fireEvent.click(screen.getByLabelText('Show logs'));
     const activityContent = mockActivityLaunch.mock.calls[0][0].content;
     render(<TestContext>{activityContent}</TestContext>);
 
     await waitFor(() => {
       expect(mockXTermWrite).toHaveBeenCalledWith(expect.stringContaining('log line 1'));
     });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Follow' }));
+
+    // With Follow off and logs already loaded, the stream is paused and not refetched.
+    const callsBefore = vi.mocked(Pod.prototype.getLogs).mock.calls.length;
+    fireEvent.mouseDown(document.querySelectorAll('.MuiSelect-select')[3]);
+    fireEvent.click(await screen.findByText('Last 15 minutes'));
+
+    await waitFor(() => {
+      expect(Pod.prototype.getLogs).toHaveBeenLastCalledWith(
+        expect.any(String),
+        expect.any(Function),
+        expect.objectContaining({ sinceSeconds: 900, follow: false })
+      );
+    });
+    expect(vi.mocked(Pod.prototype.getLogs).mock.calls.length).toBeGreaterThan(callsBefore);
   });
 
   it('debounces processAllLogs and batches multiple pod updates', async () => {
@@ -430,7 +959,7 @@ describe('LogsButton', () => {
         <LogsButton item={new Deployment(deploymentData as any)} />
       </TestContext>
     );
-    fireEvent.click(screen.getByLabelText('translation|Show logs'));
+    fireEvent.click(screen.getByLabelText('Show logs'));
     const activityContent = mockActivityLaunch.mock.calls[0][0].content;
     render(<TestContext>{activityContent}</TestContext>);
 
@@ -460,6 +989,59 @@ describe('LogsButton', () => {
     vi.useRealTimers();
   });
 
+  it('orders entries of all pods within the same second', async () => {
+    vi.useFakeTimers();
+    mockClusterFetch.mockResolvedValue({
+      json: async () => ({
+        items: [
+          { ...mockPodData, metadata: { name: 'pod-1', uid: 'u1' } },
+          { ...mockPodData, metadata: { name: 'pod-2', uid: 'u2' } },
+        ],
+      }),
+    });
+
+    const callbacks: Record<string, (result: { logs: string[] }) => void> = {};
+
+    Pod.prototype.getLogs = vi.fn(function (this: any, ...args: any[]) {
+      callbacks[this.getName()] = args.find(arg => typeof arg === 'function');
+      return () => {};
+    }) as any;
+
+    render(
+      <TestContext>
+        <WorkloadLogs item={new Deployment(deploymentData as any)} />
+      </TestContext>
+    );
+
+    await waitFor(() => expect(Object.keys(callbacks)).toEqual(['pod-1', 'pod-2']));
+
+    act(() => {
+      callbacks['pod-1']({
+        logs: ['2023-01-01T00:00:01.100000000Z first\n', '2023-01-01T00:00:01.300000000Z third\n'],
+      });
+      callbacks['pod-2']({
+        logs: [
+          '2023-01-01T00:00:01.200000000Z second\n',
+          '2023-01-01T00:00:01.300000001Z fourth\n',
+        ],
+      });
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+
+    const written: string = mockXTermWrite.mock.calls[0][0];
+    expect(written.match(/first|second|third|fourth/g)).toEqual([
+      'first',
+      'second',
+      'third',
+      'fourth',
+    ]);
+
+    vi.useRealTimers();
+  });
+
   it('cancels timer on unmount', async () => {
     vi.useFakeTimers();
     const spy = vi.spyOn(global, 'clearTimeout');
@@ -481,7 +1063,7 @@ describe('LogsButton', () => {
         <LogsButton item={new Deployment(deploymentData as any)} />
       </TestContext>
     );
-    fireEvent.click(screen.getByLabelText('translation|Show logs'));
+    fireEvent.click(screen.getByLabelText('Show logs'));
     const activityContent = mockActivityLaunch.mock.calls[0][0].content;
     const { unmount } = render(<TestContext>{activityContent}</TestContext>);
 
@@ -516,6 +1098,20 @@ describe('LogsButton', () => {
         status: 'open',
       },
     });
+  });
+
+  it('renders workload logs inline without launching an Activity', async () => {
+    mockClusterFetch.mockResolvedValue({ json: async () => ({ items: [mockPodData] }) });
+
+    render(
+      <TestContext>
+        <WorkloadLogs item={new Deployment(deploymentData as any)} />
+      </TestContext>
+    );
+
+    await waitFor(() => expect(mockClusterFetch).toHaveBeenCalled());
+    expect(screen.getByTestId('mock-log-viewer')).toBeInTheDocument();
+    expect(mockActivityLaunch).not.toHaveBeenCalled();
   });
 
   it('launchWorkloadLogs ignores non-loggable workloads safely (cross-bundle check)', () => {
@@ -578,7 +1174,7 @@ describe('LogsButton', () => {
       </TestContext>
     );
 
-    fireEvent.click(screen.getByLabelText('translation|Show logs'));
+    fireEvent.click(screen.getByLabelText('Show logs'));
     const activityContent = mockActivityLaunch.mock.calls[0][0].content;
     render(<TestContext>{activityContent}</TestContext>);
 
@@ -602,7 +1198,7 @@ describe('LogsButton', () => {
 
     // Now change severity filter by directly clicking the button
     const selects = document.querySelectorAll('.MuiSelect-select');
-    const severitySelect = selects[3];
+    const severitySelect = selects[4];
     fireEvent.mouseDown(severitySelect);
 
     await waitFor(() => {
@@ -627,5 +1223,129 @@ describe('LogsButton', () => {
 
     // Verify stream was not restarted
     expect(getLogsCallCount).toBe(1);
+  });
+  // A severity change repaints the terminal from the logs kept in state. Only the entries
+  // already drained are on screen, so repainting the whole batch would let the frames that
+  // are still queued append their entries a second time.
+  it('does not duplicate the queued tail when the severity changes mid-drain', async () => {
+    const frames: FrameRequestCallback[] = [];
+    const requestAnimationFrameSpy = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation(callback => {
+        frames.push(callback);
+        return frames.length;
+      });
+    mockClusterFetch.mockResolvedValue({
+      json: async () => ({ items: [mockPodData] }),
+    });
+
+    let onLogsCallback: any;
+    Pod.prototype.getLogs = vi.fn((...args: any[]) => {
+      onLogsCallback = args.find(arg => typeof arg === 'function');
+      return () => {};
+    }) as any;
+
+    render(
+      <TestContext>
+        <LogsButton item={new Deployment(deploymentData as any)} />
+      </TestContext>
+    );
+    fireEvent.click(screen.getByLabelText('Show logs'));
+    const activityContent = mockActivityLaunch.mock.calls[0][0].content;
+    render(<TestContext>{activityContent}</TestContext>);
+
+    // The drain only runs for a single selected pod; "All pods" repaints wholesale.
+    await waitFor(() => expect(document.querySelectorAll('.MuiSelect-select')[0]).toBeTruthy());
+    fireEvent.mouseDown(document.querySelectorAll('.MuiSelect-select')[0]);
+    fireEvent.click(await screen.findByText('test-pod-1'));
+    await waitFor(() => expect(onLogsCallback).toBeDefined());
+
+    // Two chunks worth of entries, so the second one is left queued on a frame.
+    const newLogs = Array.from({ length: 1500 }, (_, index) => `[ERROR] line ${index}\n`);
+    act(() => onLogsCallback({ logs: newLogs }));
+    expect(frames).toHaveLength(1);
+
+    // Repaint under a narrowed severity while that frame is still pending. Clicking INFO
+    // deselects it, so the ERROR entries above stay on screen.
+    mockXTermWrite.mockClear();
+    const severitySelect = document.querySelectorAll('.MuiSelect-select')[4];
+    fireEvent.mouseDown(severitySelect);
+    await waitFor(() => expect(document.querySelector('.MuiList-root')).toBeInTheDocument());
+    const infoOption = Array.from(document.querySelectorAll('.MuiMenuItem-root')).find(
+      el => el.textContent === 'INFO'
+    );
+    fireEvent.click(infoOption!);
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    await waitFor(() => expect(mockXTermClear).toHaveBeenCalled());
+
+    // The repaint owes the terminal only what had been drained, so the frame that is still
+    // queued can append the rest without any entry reaching the terminal twice.
+    const repainted = mockXTermWrite.mock.calls.map(call => call[0]).join('');
+    expect(repainted).toContain('line 999');
+    expect(repainted).not.toContain('line 1000');
+
+    act(() => frames[0](0));
+
+    const written = mockXTermWrite.mock.calls.map(call => call[0]).join('');
+    const timesWritten = (index: number) => written.split(`line ${index}\r\n`).length - 1;
+    expect(timesWritten(999)).toBe(1);
+    expect(timesWritten(1000)).toBe(1);
+    expect(timesWritten(1499)).toBe(1);
+
+    requestAnimationFrameSpy.mockRestore();
+  });
+
+  it('broadcasts severity updates to other hook instances', async () => {
+    const getLogsMock = vi.fn(() => {
+      return () => {};
+    });
+    Pod.prototype.getLogs = getLogsMock;
+
+    // 1. Render a consumer hook
+    const { result } = renderHook(() =>
+      useLocalStorageState<string[]>('headlamp.logs.severityFilter', ['error', 'warn', 'info'])
+    );
+
+    mockClusterFetch.mockResolvedValue({
+      json: async () => ({ items: [mockPodData] }),
+    });
+
+    mockActivityLaunch.mockClear();
+
+    // 2. Render the component and trigger log fetching
+    render(
+      <TestContext>
+        <LogsButton item={new Deployment(deploymentData as any)} />
+      </TestContext>
+    );
+    const button = screen.getByRole('button', { name: 'Show logs' });
+    fireEvent.click(button);
+
+    const activityContent = mockActivityLaunch.mock.calls[0][0].content;
+    render(<TestContext>{activityContent}</TestContext>);
+
+    // 3. Wait for the popup to open and mock the log response
+    await waitFor(() => {
+      expect(getLogsMock).toHaveBeenCalled();
+    });
+
+    // 4. Change severity filter directly in the UI
+    const selects = document.querySelectorAll('.MuiSelect-select');
+    const severitySelect = selects[4];
+    fireEvent.mouseDown(severitySelect);
+
+    await waitFor(() => {
+      expect(document.querySelector('.MuiList-root')).toBeInTheDocument();
+    });
+
+    const infoOption = Array.from(document.querySelectorAll('.MuiMenuItem-root')).find(
+      el => el.textContent === 'INFO'
+    );
+    // Uncheck INFO
+    fireEvent.click(infoOption!);
+
+    // 5. Verify the hook state reflects the unchecked INFO severity
+    // (default was ['error', 'warn', 'info'], so unchecking INFO leaves ['error', 'warn'])
+    expect(result.current[0]).toEqual(['error', 'warn']);
   });
 });

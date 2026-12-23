@@ -16,9 +16,12 @@
 
 import { configureStore } from '@reduxjs/toolkit';
 import { SnackbarProvider } from 'notistack';
-import { PropsWithChildren } from 'react';
+import { PropsWithChildren, useEffect, useRef, useState } from 'react';
 import { Provider } from 'react-redux';
 import { MemoryRouter, Route } from 'react-router-dom';
+import type { ConfigState } from '../redux/configSlice';
+import { setConfig } from '../redux/configSlice';
+import { addEventCallback, HeadlampEvent } from '../redux/headlampEventSlice';
 import defaultStore from '../redux/stores/store';
 
 /**
@@ -28,6 +31,18 @@ import defaultStore from '../redux/stores/store';
  */
 export const API_BASE = 'http://localhost:4466';
 
+/**
+ * Collects the Headlamp events dispatched while a test runs, so tests can assert
+ * on the plugin-facing event contract (type + payload).
+ *
+ * Event callbacks cannot be unregistered, so every call gets its own array.
+ */
+export function recordHeadlampEvents(store: { dispatch: (action: any) => any } = defaultStore) {
+  const events: HeadlampEvent[] = [];
+  store.dispatch(addEventCallback(event => events.push(event)));
+  return events;
+}
+
 export type TestContextProps = PropsWithChildren<{
   store?: ReturnType<typeof configureStore>;
   routerMap?: Record<string, string>;
@@ -35,10 +50,52 @@ export type TestContextProps = PropsWithChildren<{
   urlSearchParams?: {
     [key: string]: string;
   };
+  /**
+   * Clusters to expose through the production singleton store while rendering.
+   * Some components read it directly instead of through the Provider.
+   */
+  singletonClusters?: ConfigState['clusters'];
 }>;
 
+function replaceSingletonClusters(clusters: ConfigState['clusters']) {
+  const config = defaultStore.getState().config;
+  defaultStore.dispatch(
+    setConfig({
+      clusters,
+      clusterSources: config.clusterSources,
+      isDynamicClusterEnabled: config.isDynamicClusterEnabled,
+      namespaceDiscoveryEnabled: config.namespaceDiscoveryEnabled,
+      allowKubeconfigChanges: config.allowKubeconfigChanges,
+      defaultPodDebugImage: config.defaultPodDebugImage,
+      defaultNodeShellImage: config.defaultNodeShellImage,
+      defaultNodeShellNamespace: config.defaultNodeShellNamespace,
+      defaultLightTheme: config.defaultLightTheme,
+      defaultDarkTheme: config.defaultDarkTheme,
+      forceTheme: config.forceTheme,
+      oidcAutoLogin: config.oidcAutoLogin ?? undefined,
+      backstageOrigin: config.backstageOrigin,
+    })
+  );
+}
+
 export function TestContext(props: TestContextProps) {
-  const { store, routerMap, urlPrefix = '', urlSearchParams, children } = props;
+  const { store, routerMap, urlPrefix = '', urlSearchParams, singletonClusters, children } = props;
+  const previousSingletonClusters = useRef(defaultStore.getState().config.clusters);
+  const restoresSingletonClusters = useRef(singletonClusters !== undefined);
+  useState(() => {
+    if (singletonClusters !== undefined) {
+      replaceSingletonClusters(singletonClusters);
+    }
+    return true;
+  });
+  useEffect(
+    () => () => {
+      if (restoresSingletonClusters.current) {
+        replaceSingletonClusters(previousSingletonClusters.current);
+      }
+    },
+    []
+  );
   let url = '';
   let routePath = '';
 

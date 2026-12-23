@@ -19,6 +19,56 @@ import fs from 'node:fs';
 import path from 'path';
 
 export const SETTINGS_PATH = path.join(app?.getPath('userData') || 'testing', 'settings.json');
+const DEVELOPMENT_PLUGINS_SETTING = 'developmentPlugins';
+
+export function getAdminSettingsName(productName: string = 'Headlamp'): string {
+  return (
+    productName
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'headlamp'
+  );
+}
+
+function getAdminSettingsDirectoryName(productName: string, platform: NodeJS.Platform): string {
+  const safeName = productName
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '-')
+    .replace(/^\.+/, '')
+    .replace(/[. ]+$/, '');
+  if (!safeName) {
+    return platform === 'linux' ? 'headlamp' : 'Headlamp';
+  }
+  return platform === 'linux' ? getAdminSettingsName(safeName) : safeName;
+}
+
+export function getAdminSettingsPath(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  productName = 'Headlamp'
+): string | undefined {
+  if (env.HEADLAMP_ADMIN_SETTINGS) {
+    return env.HEADLAMP_ADMIN_SETTINGS;
+  }
+  const settingsName = getAdminSettingsDirectoryName(productName, platform);
+  if (platform === 'darwin') {
+    return path.posix.join('/Library/Application Support', settingsName, 'settings.json');
+  }
+  if (platform === 'win32') {
+    return path.win32.join(env.ProgramData || 'C:\\ProgramData', settingsName, 'settings.json');
+  }
+  if (platform === 'linux') {
+    return path.posix.join('/etc', settingsName, 'settings.json');
+  }
+  return undefined;
+}
+
+function asSettingsObject(value: unknown): Record<string, any> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, any>)
+    : {};
+}
 
 /**
  * Loads the user settings.
@@ -40,4 +90,29 @@ export function loadSettings(settingsPath: string): Record<string, any> {
  */
 export function saveSettings(settingsPath: string, settings: Record<string, any>) {
   fs.writeFileSync(settingsPath, JSON.stringify(settings), 'utf-8');
+}
+
+/**
+ * Reads whether packaged apps may load development plugins and issue capabilities to them.
+ *
+ * @param settingsPath - Settings file to read.
+ * @returns Whether Plugin Development Mode is explicitly enabled.
+ */
+export function areDevelopmentPluginsEnabled(settingsPath: string = SETTINGS_PATH): boolean {
+  return asSettingsObject(loadSettings(settingsPath))[DEVELOPMENT_PLUGINS_SETTING] === true;
+}
+
+/**
+ * Persists whether packaged apps may load development plugins and issue capabilities to them.
+ *
+ * @param enabled - Whether Plugin Development Mode should be enabled.
+ * @param settingsPath - Settings file to update.
+ */
+export function setDevelopmentPluginsEnabled(
+  enabled: boolean,
+  settingsPath: string = SETTINGS_PATH
+): void {
+  const settings = asSettingsObject(loadSettings(settingsPath));
+  settings[DEVELOPMENT_PLUGINS_SETTING] = enabled;
+  saveSettings(settingsPath, settings);
 }

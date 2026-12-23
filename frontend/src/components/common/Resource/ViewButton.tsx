@@ -15,8 +15,10 @@
  */
 
 import { Icon } from '@iconify/react';
+import { useSnackbar } from 'notistack';
 import React, { useCallback, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
+import { isUnverifiedNamespace } from '../../../lib/k8s/api/v2/useKubeObjectList';
 import { KubeObject } from '../../../lib/k8s/cluster';
 import { Activity } from '../../activity/Activity';
 import ActionButton, { ButtonStyle } from '../ActionButton';
@@ -31,9 +33,27 @@ export interface ViewButtonProps {
   buttonStyle?: ButtonStyle;
 }
 
+/** Returns a YAML viewer placement suitable for the current viewport width. */
+function getActivityLocation() {
+  if (window.innerWidth >= 1280) {
+    return 'split-right-wide' as const;
+  }
+
+  if (window.innerWidth >= 600) {
+    return 'window-medium' as const;
+  }
+
+  return 'full' as const;
+}
+
 function ViewButton({ item, buttonStyle, initialToggle }: ViewButtonProps) {
   const { t } = useTranslation();
-  const activityId = 'yaml-' + item.metadata.uid;
+  const { enqueueSnackbar } = useSnackbar();
+  // A namespace placeholder has no uid, so it is told apart by its cluster and name instead.
+  const activityId =
+    'yaml-' +
+    (item.metadata.uid ??
+      `${item.cluster}/${item.kind}/${item.metadata.namespace ?? ''}/${item.metadata.name}`);
   const launchRequestRef = React.useRef(0);
 
   const launchActivity = useCallback(async () => {
@@ -56,6 +76,13 @@ function ViewButton({ item, buttonStyle, initialToggle }: ViewButtonProps) {
         },
         err
       );
+      // A namespace placeholder is name-only, so showing it would misrepresent the namespace.
+      if ((item.kind === 'Secret' && 'dataCount' in item.jsonData) || isUnverifiedNamespace(item)) {
+        enqueueSnackbar(t('translation|Failed to load resources'), {
+          variant: 'error',
+        });
+        return;
+      }
     }
 
     if (requestId !== launchRequestRef.current) {
@@ -68,7 +95,7 @@ function ViewButton({ item, buttonStyle, initialToggle }: ViewButtonProps) {
       title: editorItem.metadata.name,
       cluster: editorItem.cluster,
       icon: <Icon icon="mdi:eye" />,
-      location: 'window',
+      location: getActivityLocation(),
       content: (
         <EditorDialog
           noDialog
@@ -80,7 +107,7 @@ function ViewButton({ item, buttonStyle, initialToggle }: ViewButtonProps) {
         />
       ),
     });
-  }, [activityId, item]);
+  }, [activityId, enqueueSnackbar, item, t]);
 
   const initialToggleRef = React.useRef(initialToggle);
 

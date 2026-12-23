@@ -22,6 +22,7 @@ declare module '@mui/private-theming' {
 
 import { Activity } from './components/activity/Activity';
 import * as CommonComponents from './components/common';
+import * as ResourceMap from './components/resourceMap';
 import type { AppTheme } from './lib/AppTheme';
 import * as K8s from './lib/k8s';
 import * as ApiProxy from './lib/k8s/apiProxy';
@@ -29,15 +30,29 @@ import * as Notification from './lib/notification';
 import * as Router from './lib/router';
 import * as Utils from './lib/util';
 import { Headlamp, Plugin } from './plugin/lib';
-import { getSupportedLocales, isLocaleSupported, useTranslation } from './plugin/pluginI18n';
+import {
+  getPluginTranslation,
+  getSupportedLocales,
+  isLocaleSupported,
+  useTranslation,
+} from './plugin/pluginI18n';
 import { PluginSettingsDetailsProps } from './plugin/pluginsSlice';
-import type { CallbackActionOptions, HeadlampEvent } from './plugin/registry';
+import type {
+  AppThemeRegistrationOptions,
+  CallbackActionOptions,
+  HeadlampEvent,
+  PluginRunCommand,
+  Relation,
+} from './plugin/registry';
 import Registry, {
   AppLogoProps,
   clusterAction,
   ClusterChooserProps,
+  ClusterPreOpenContext,
+  ClusterPreOpenHook,
   ConfigStore,
   DefaultAppBarAction,
+  DefaultCreateProject,
   DefaultDetailsViewSection,
   DefaultHeadlampEvents,
   DefaultSidebars,
@@ -50,8 +65,11 @@ import Registry, {
   registerAppLogo,
   registerAppTheme,
   registerClusterChooser,
+  registerClusterEmptyState,
+  registerClusterProviderDeleteHandler,
   registerClusterProviderDialog,
   registerClusterProviderMenuItem,
+  registerClusterProviderPreOpen,
   registerClusterStatus,
   registerCustomCreateProject,
   registerDetailsViewHeaderAction,
@@ -69,8 +87,10 @@ import Registry, {
   registerProjectApiResource,
   registerProjectDeleteButton,
   registerProjectDetailsTab,
+  registerProjectGrouping,
   registerProjectHeaderAction,
   registerProjectOverviewSection,
+  registerResourceRelationProvider,
   registerResourceTableColumnsProcessor,
   registerRoute,
   registerRouteFilter,
@@ -79,7 +99,17 @@ import Registry, {
   registerUIPanel,
   runCommand,
 } from './plugin/registry';
+import type { ClusterDeleteHandler, ClusterEmptyStateProps } from './redux/clusterProviderSlice';
+import { PluginSettingsAPI as Settings } from './settings/pluginSettings';
 export type { ApiResource } from './plugin/registry';
+export type { PluginSettingsValidatedOptions } from './settings/pluginSettings';
+export type {
+  PluginSettingsSchema,
+  PluginSettingsValidationError,
+  PluginSettingsValidationResult,
+  PluginSettingsValueResult,
+  PluginSettingsValidator,
+} from './settings/pluginSettingsValidation';
 
 // We export k8s (lowercase) since someone may use it as we do in the Headlamp source code.
 export {
@@ -87,6 +117,7 @@ export {
   K8s,
   K8s as k8s,
   CommonComponents,
+  ResourceMap,
   Utils,
   Router,
   Plugin,
@@ -94,6 +125,7 @@ export {
   Headlamp,
   Notification,
   DefaultAppBarAction,
+  DefaultCreateProject,
   DefaultDetailsViewSection,
   DefaultHeadlampEvents,
   DetailsViewDefaultHeaderActions,
@@ -101,6 +133,7 @@ export {
   registerAppLogo,
   registerAppBarAction,
   registerClusterChooser,
+  registerClusterEmptyState,
   registerDetailsViewHeaderAction,
   registerDetailsViewSection,
   registerDetailsViewSectionsProcessor,
@@ -117,36 +150,49 @@ export {
   clusterAction,
   runCommand,
   registerAddClusterProvider,
+  registerClusterProviderDeleteHandler,
   registerClusterProviderDialog,
   registerClusterProviderMenuItem,
+  registerClusterProviderPreOpen,
   registerHeadlampEventCallback,
   ConfigStore,
   registerKindIcon,
   registerMapSource,
+  registerResourceRelationProvider,
   PluginManager,
   registerUIPanel,
   registerAppTheme,
   registerKubeObjectGlance,
   useTranslation,
+  getPluginTranslation,
   isLocaleSupported,
   getSupportedLocales,
   registerCustomCreateProject,
   registerProjectDetailsTab,
+  registerProjectGrouping,
   registerProjectOverviewSection,
   registerProjectHeaderAction,
   registerClusterStatus,
   registerProjectApiResource,
   registerProjectDeleteButton,
   Activity,
+  Settings,
 };
 
 export type {
   AppLogoProps,
   AppTheme,
+  AppThemeRegistrationOptions,
   PluginSettingsDetailsProps,
   CallbackActionOptions,
   ClusterChooserProps,
+  ClusterDeleteHandler,
+  ClusterEmptyStateProps,
+  ClusterPreOpenContext,
+  ClusterPreOpenHook,
   DetailsViewSectionProps,
   DefaultSidebars,
   HeadlampEvent,
+  PluginRunCommand,
+  Relation,
 };

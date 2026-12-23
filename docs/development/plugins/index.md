@@ -32,7 +32,15 @@ Complete tutorial from installation to your first working plugin, with practical
 
 ### 🛠️ [Building & Shipping Plugins](./building.md)
 
-Learn the development workflow, production builds, and deployment strategies.
+Learn the development workflow, testing, production builds, and deployment strategies.
+
+### 🔐 [Desktop Command Capabilities](./command-capabilities.md)
+
+Configure product-owned command grants for verified plugins.
+
+### [Desktop Cluster Registration Providers](./cluster-registration-providers.md)
+
+Add capability-protected native credential providers for desktop products.
 
 ### 📖 [Common Patterns](./common-patterns.md)
 
@@ -50,6 +58,12 @@ Share your plugins with the community through Artifact Hub.
 
 Add support for multiple languages and locales
 
+### ⚙️ [Plugin Settings Schemas (Experimental / Preview)](./settings.md)
+
+Describe settings once for generated forms, validation, localization, and
+preview deployment tooling. Validate schemas and rollout behavior before
+production use.
+
 ## Ready to Start?
 
 👉 **New to plugins?** Start with our [Getting Started Guide](./getting-started.md)
@@ -58,6 +72,6 @@ Add support for multiple languages and locales
 
 👉 **Ready to build?** Jump into [Building & Shipping](./building.md)
 
-👉 **Need architectural details?** Read about [Plugin Architecture](./architecture.md)
+👉 **Need architectural details?** Read about [Plugin Architecture](../architecture.md)
 
 The Headlamp plugin ecosystem is growing rapidly. Whether you're building internal tools or creating plugins for the community, you're contributing to making Kubernetes more accessible and powerful for everyone!

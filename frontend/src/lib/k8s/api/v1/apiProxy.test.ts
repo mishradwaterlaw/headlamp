@@ -19,13 +19,25 @@
  * https://github.com/nock/nock
  */
 
+import { IDBFactory } from 'fake-indexeddb';
 import nock from 'nock';
-import { Mock, MockedFunction } from 'vitest';
+import { expectTypeOf, Mock, MockedFunction } from 'vitest';
 import WS from 'vitest-websocket-mock';
+import { encodeBase64 } from '../../../../helpers/base64';
 import { getAppUrl } from '../../../../helpers/getAppUrl';
+import * as headers from '../../../../helpers/getHeadlampAPIHeaders';
+import { setBackendToken } from '../../../../helpers/getHeadlampAPIHeaders';
+import { setConfig, setStatelessConfig } from '../../../../redux/configSlice';
+import store from '../../../../redux/stores/store';
+import * as stateless from '../../../../stateless';
 import * as cluster from '../../../cluster';
+import { encodeClusterPath } from '../../../oidcLogout';
+import { queryClient } from '../../../queryClient';
 import * as apiProxy from '../../apiProxy';
+import type { KubeObjectInterface } from '../../KubeObject';
+import { setCluster, testAuth } from './clusterApi';
 
+const realFetch = globalThis.fetch;
 const baseApiUrl = getAppUrl();
 const wsUrl = baseApiUrl.replace('http', 'ws');
 const testPath = '/test/url';
@@ -55,6 +67,93 @@ const mockMultipleResource: [group: string, version: string, resource: string][]
   ['groupC', 'v1', 'resourceC'],
   ['groupD', 'v1', 'resourceD'],
 ];
+
+interface TestResource extends KubeObjectInterface {
+  spec: { replicas: number };
+  status: { readyReplicas: number };
+}
+
+interface TestRole extends KubeObjectInterface {
+  rules: { verbs: string[] }[];
+}
+
+interface InterfacePayload {
+  metadata: { name: string };
+  data: Record<string, string>;
+}
+
+describe('PUT request types', () => {
+  it('preserves response and factory types', () => {
+    const payload = { metadata: { name: 'test' }, spec: { replicas: 2 } };
+    const interfacePayload: InterfacePayload = {
+      metadata: { name: 'config' },
+      data: { key: 'value' },
+    };
+    const jsonPut = () => apiProxy.put<TestResource>(testPath, payload);
+    const defaultPut = () => apiProxy.put(testPath, payload);
+    const interfacePut = () => apiProxy.put(testPath, interfacePayload);
+    const defaultInlinePut = () =>
+      apiProxy.put(testPath, {
+        metadata: { name: 'config' },
+        data: { key: 'value' },
+      });
+    const rawPut = () => apiProxy.put<TestResource>(testPath, payload, true, { isJSON: false });
+    const rawPutWithUndefinedLogout = () =>
+      apiProxy.put<TestResource>(testPath, payload, undefined, { isJSON: false });
+    const dynamicPut = (isJSON: boolean) =>
+      apiProxy.put<TestResource>(testPath, payload, true, { isJSON });
+    const forwardedOptionsPut = (requestOptions: apiProxy.ClusterRequestParams | undefined) =>
+      apiProxy.put<TestResource>(testPath, payload, true, requestOptions);
+    const client = apiProxy.apiFactory<TestResource>(...mockSingleResource);
+    const defaultClient = apiProxy.apiFactory(...mockSingleResource);
+    const namespacedClient = apiProxy.apiFactoryWithNamespace<TestResource>(...mockSingleResource);
+    const multiClient = apiProxy.apiFactory<TestResource>(...mockMultipleResource);
+    const multiNamespacedClient = apiProxy.apiFactoryWithNamespace<TestResource>(
+      ...mockMultipleResource
+    );
+    const factoryPut = () => client.put(payload);
+    const interfaceFactoryPut = () => defaultClient.put(interfacePayload);
+    const defaultFactoryPut = () =>
+      defaultClient.put({
+        metadata: { name: 'config' },
+        data: { key: 'value' },
+      });
+    const namespacedFactoryPut = () => namespacedClient.put(payload);
+    const multiFactoryPut = () => multiClient.put(payload);
+    const multiNamespacedFactoryPut = () => multiNamespacedClient.put(payload);
+    const roleClient = apiProxy.apiFactory<TestRole>(...mockSingleResource);
+    const rolePut = () =>
+      roleClient.put({ metadata: { name: 'reader' }, rules: [{ verbs: ['get'] }] });
+    const invalidRolePut = () =>
+      // @ts-expect-error PUT replaces the object, so required resource fields remain required.
+      roleClient.put({ metadata: { name: 'reader' } });
+
+    expectTypeOf(jsonPut).returns.toEqualTypeOf<Promise<TestResource>>();
+    expectTypeOf(defaultPut).returns.toEqualTypeOf<Promise<KubeObjectInterface>>();
+    expectTypeOf(interfacePut).returns.toEqualTypeOf<Promise<KubeObjectInterface>>();
+    expectTypeOf(defaultInlinePut).returns.toEqualTypeOf<Promise<KubeObjectInterface>>();
+    expectTypeOf(rawPut).returns.toEqualTypeOf<Promise<Response>>();
+    expectTypeOf(rawPutWithUndefinedLogout).returns.toEqualTypeOf<Promise<Response>>();
+    expectTypeOf(dynamicPut).returns.toEqualTypeOf<Promise<TestResource | Response>>();
+    expectTypeOf(forwardedOptionsPut).returns.toEqualTypeOf<Promise<TestResource | Response>>();
+    expectTypeOf(factoryPut).returns.toEqualTypeOf<Promise<TestResource>>();
+    expectTypeOf(interfaceFactoryPut).returns.toEqualTypeOf<Promise<KubeObjectInterface>>();
+    expectTypeOf(defaultFactoryPut).returns.toEqualTypeOf<Promise<KubeObjectInterface>>();
+    expectTypeOf(namespacedFactoryPut).returns.toEqualTypeOf<Promise<TestResource>>();
+    expectTypeOf(multiFactoryPut).returns.toEqualTypeOf<Promise<TestResource>>();
+    expectTypeOf(multiNamespacedFactoryPut).returns.toEqualTypeOf<Promise<TestResource>>();
+    expectTypeOf(rolePut).returns.toEqualTypeOf<Promise<TestRole>>();
+    expectTypeOf(invalidRolePut).toBeFunction();
+    const invalidPut = () =>
+      apiProxy.put<TestResource>(testPath, {
+        // @ts-expect-error Explicit response types reject incompatible payloads.
+        metadata: 'invalid',
+        spec: { replicas: 2 },
+      });
+    expectTypeOf(invalidPut).toBeFunction();
+  });
+});
+
 const mockConfigMap = {
   apiVersion: 'v1',
   kind: 'ConfigMap',
@@ -85,10 +184,38 @@ const modifiedConfigMap = {
   metadata: { ...mockConfigMap.metadata, resourceVersion: '5678' },
   data: { ...mockConfigMap.data, volumeName: 'pvc-xyz-5678' },
 };
+const oldestConfigMap = {
+  ...mockConfigMap,
+  metadata: {
+    ...mockConfigMap.metadata,
+    creationTimestamp: '2023-04-25T20:31:27Z',
+    name: 'oldest',
+    uid: 'abc-oldest',
+  },
+};
+const middleConfigMap = {
+  ...mockConfigMap,
+  metadata: {
+    ...mockConfigMap.metadata,
+    creationTimestamp: '2023-04-26T20:31:27Z',
+    name: 'middle',
+    uid: 'abc-middle',
+  },
+};
+const newestConfigMap = {
+  ...mockConfigMap,
+  metadata: {
+    ...mockConfigMap.metadata,
+    creationTimestamp: '2023-04-27T20:31:27Z',
+    name: 'newest',
+    uid: 'abc-newest',
+  },
+};
 
 describe('apiProxy', () => {
   describe('clusterRequest', () => {
     afterEach(() => {
+      setBackendToken(null);
       nock.cleanAll();
     });
 
@@ -97,6 +224,21 @@ describe('apiProxy', () => {
 
       const response = await apiProxy.clusterRequest(testPath);
       expect(response).toEqual(mockResponse);
+    });
+
+    it('adds backend credentials to non-cluster requests', async () => {
+      let backendTokenHeader: string | string[] | undefined;
+      setBackendToken('desktop-token');
+      nock(baseApiUrl)
+        .get(testPath)
+        .reply(function () {
+          backendTokenHeader = this.req.headers['x-headlamp_backend-token'];
+          return [200, mockResponse];
+        });
+
+      await apiProxy.clusterRequest(testPath);
+
+      expect(backendTokenHeader).toBe('desktop-token');
     });
 
     it('Successfully handles clusterRequest with status 401', async () => {
@@ -123,6 +265,59 @@ describe('apiProxy', () => {
       const response = await apiProxy.clusterRequest(testPath, {}, queryParams);
       expect(response).toEqual(mockResponse);
     });
+
+    it.each([
+      ['Headers', new Headers({ 'X-CUSTOM-HEADER': 'headers-value' }), 'headers-value'],
+      ['header tuples', [['X-CUSTOM-HEADER', 'tuple-value']] as [string, string][], 'tuple-value'],
+    ])('adds backend credentials to %s input', async (_name, headers, customHeader) => {
+      setBackendToken('desktop-token');
+      nock(baseApiUrl)
+        .get(`/clusters/${clusterName}${testPath}`)
+        .matchHeader('X-CUSTOM-HEADER', customHeader)
+        .matchHeader('X-HEADLAMP_BACKEND-TOKEN', 'desktop-token')
+        .reply(200, mockResponse);
+
+      const response = await apiProxy.clusterRequest(testPath, { cluster: clusterName, headers });
+
+      expect(response).toEqual(mockResponse);
+    });
+
+    it('auto-logs out after a 401 with a Headers authorization value', async () => {
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+      nock(baseApiUrl).get(`/clusters/${clusterName}${testPath}`).reply(401, errorResponse401);
+      const logoutRequest = nock(baseApiUrl)
+        .post(`/encoded-clusters/${encodeClusterPath(clusterName)}/clear-token`)
+        .reply(200);
+
+      await expect(
+        apiProxy.clusterRequest(testPath, {
+          cluster: clusterName,
+          headers: new Headers({ Authorization: '******' }),
+        })
+      ).rejects.toThrow(errorResponse401.error);
+
+      expect(consoleError).toHaveBeenCalledWith(
+        'Logging out due to auth error',
+        expect.objectContaining({ status: 401, path: testPath })
+      );
+      await vi.waitFor(() => expect(logoutRequest.isDone()).toBe(true));
+    });
+
+    it('does not auto-log out after a clusterless 401', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      nock(baseApiUrl).get(testPath).reply(401, errorResponse401);
+      const logoutRequest = nock(baseApiUrl)
+        .post(/\/encoded-clusters\/.*\/clear-token/)
+        .reply(200);
+
+      await expect(
+        apiProxy.clusterRequest(testPath, {
+          headers: new Headers({ Authorization: '******' }),
+        })
+      ).rejects.toThrow(errorResponse401.error);
+
+      expect(logoutRequest.isDone()).toBe(false);
+    });
   });
 
   describe('apiFactory, apiFactoryWithNamespace', () => {
@@ -130,6 +325,11 @@ describe('apiProxy', () => {
     let errCb: Mock;
 
     beforeEach(() => {
+      store.dispatch(
+        setConfig({
+          clusters: { [clusterName]: { name: clusterName, auth_type: '' } },
+        })
+      );
       nock(baseApiUrl)
         .persist()
         .get(
@@ -172,6 +372,67 @@ describe('apiProxy', () => {
 
         server.send(JSON.stringify({ type: 'MODIFIED', object: modifiedConfigMap }));
         expect(cb).toHaveBeenNthCalledWith(3, [{ actionType: 'MODIFIED', ...modifiedConfigMap }]);
+      });
+
+      it('applies a MODIFIED event whose resourceVersion is distinct but collapses under parseInt', async () => {
+        const server = new WS(
+          `${wsUrl}clusters/${clusterName}/apis/${mockSingleResource[0]}/${mockSingleResource[1]}/${mockSingleResource[2]}`
+        );
+
+        const client = apiProxy.apiFactory(...mockSingleResource);
+        client.list(cb, errCb, {}, clusterName);
+
+        await server.connected;
+
+        // Two distinct resourceVersions above Number.MAX_SAFE_INTEGER that both
+        // parseInt() to the same number. resourceVersion is opaque, so the newer
+        // MODIFIED event must still be applied.
+        const addedObject = {
+          ...mockConfigMap,
+          metadata: { ...mockConfigMap.metadata, resourceVersion: '18014398509481984' },
+        };
+        const modifiedObject = {
+          ...mockConfigMap,
+          metadata: { ...mockConfigMap.metadata, resourceVersion: '18014398509481985' },
+          data: { ...mockConfigMap.data, volumeName: 'pvc-updated' },
+        };
+
+        server.send(JSON.stringify({ type: 'ADDED', object: addedObject }));
+        server.send(JSON.stringify({ type: 'MODIFIED', object: modifiedObject }));
+
+        expect(cb).toHaveBeenLastCalledWith([{ actionType: 'MODIFIED', ...modifiedObject }]);
+      });
+
+      it('applies a MODIFIED event even when the object has no resourceVersion', async () => {
+        const server = new WS(
+          `${wsUrl}clusters/${clusterName}/apis/${mockSingleResource[0]}/${mockSingleResource[1]}/${mockSingleResource[2]}`
+        );
+
+        const client = apiProxy.apiFactory(...mockSingleResource);
+        client.list(cb, errCb, {}, clusterName);
+
+        await server.connected;
+
+        const addedObject = {
+          ...mockConfigMap,
+          metadata: { ...mockConfigMap.metadata, resourceVersion: '1' },
+        };
+        // A MODIFIED event with no resourceVersion must still be applied, not dropped.
+        const modifiedObject = {
+          ...mockConfigMap,
+          metadata: { ...mockConfigMap.metadata, resourceVersion: undefined },
+          data: { ...mockConfigMap.data, volumeName: 'pvc-no-rv' },
+        };
+
+        server.send(JSON.stringify({ type: 'ADDED', object: addedObject }));
+        server.send(JSON.stringify({ type: 'MODIFIED', object: modifiedObject }));
+
+        expect(cb).toHaveBeenLastCalledWith([
+          expect.objectContaining({
+            actionType: 'MODIFIED',
+            data: expect.objectContaining({ volumeName: 'pvc-no-rv' }),
+          }),
+        ]);
       });
     });
 
@@ -584,6 +845,31 @@ describe('apiProxy', () => {
             })
             .catch(err => done(err));
         }));
+
+      it('Keeps the most recent resources when over the limit', () =>
+        new Promise<void>(done => {
+          expect.assertions(1);
+
+          apiProxy.streamResultsForCluster(
+            streamResultsUrl,
+            { cb, errCb, cluster: clusterName },
+            { watch: '1', limit: 2 }
+          );
+
+          mockServer.on('connection', async (socket: any) => {
+            for (const configMap of [oldestConfigMap, middleConfigMap, newestConfigMap]) {
+              socket.send(JSON.stringify({ type: 'ADDED', object: configMap }));
+            }
+
+            const lastCall = cb.mock.calls[cb.mock.calls.length - 1][0];
+            expect(lastCall.map((item: any) => item.metadata.name)).toEqual([
+              newestConfigMap.metadata.name,
+              middleConfigMap.metadata.name,
+            ]);
+
+            done();
+          });
+        }));
     });
   });
 
@@ -827,6 +1113,11 @@ describe('apiProxy', () => {
     const specCustom = { namespace: customNamespace };
 
     beforeEach(() => {
+      store.dispatch(
+        setConfig({
+          clusters: { [clusterName]: { name: clusterName, auth_type: '' } },
+        })
+      );
       nock(baseApiUrl)
         .post(`/clusters/${clusterName}${apiPath}`, { spec: specDefault })
         .reply(200, mockResponse);
@@ -1066,6 +1357,25 @@ describe('apiProxy', () => {
         );
         expect(response).toEqual(mockStartResponse);
       });
+
+      it('Normalizes leading-zero port numbers before sending', async () => {
+        await apiProxy.startPortForward(
+          clusterName,
+          namespace,
+          podName,
+          containerPort,
+          service,
+          serviceNamespace,
+          '08080',
+          baseApiUrl,
+          mockId
+        );
+
+        const fetchMock = global.fetch as MockedFunction<typeof fetch>;
+        const [, init] = fetchMock.mock.calls[0];
+        const sentBody = JSON.parse(String(init?.body));
+        expect(sentBody.port).toBe('8080');
+      });
     });
 
     describe('stopOrDeletePortForward', () => {
@@ -1115,19 +1425,25 @@ describe('apiProxy', () => {
     });
 
     afterEach(() => {
+      setBackendToken(null);
       vi.resetAllMocks();
     });
 
     describe('drainNode', () => {
       it('Successfully drains a node', async () => {
+        setBackendToken('desktop-token');
         const response = await apiProxy.drainNode(clusterName, nodeName);
         expect(response).toEqual(mockResponse);
 
         const [url, options] = (fetch as Mock).mock.lastCall!;
 
-        expect(url).toContain('drain-node');
+        expect(url).toBe(`${baseApiUrl}clusters/${clusterName}/drain-node`);
+        expect(options.credentials).toBe('include');
         expect(options.method).toBe('POST');
         expect(new Headers(options.headers).get('content-type')).toEqual('application/json');
+        expect(new Headers(options.headers).get('X-HEADLAMP_BACKEND-TOKEN')).toEqual(
+          'desktop-token'
+        );
         expect(options.body).toEqual(JSON.stringify({ cluster: clusterName, nodeName }));
       });
 
@@ -1148,14 +1464,21 @@ describe('apiProxy', () => {
 
     describe('drainNodeStatus', () => {
       it('Successfully gets drain node status', async () => {
+        setBackendToken('desktop-token');
         const response = await apiProxy.drainNodeStatus(clusterName, nodeName);
         expect(response).toEqual(mockResponse);
 
         const [url, options] = (fetch as Mock).mock.lastCall!;
 
-        expect(url).toContain('drain-node-status');
+        expect(url).toBe(
+          `${baseApiUrl}clusters/${clusterName}/drain-node-status?nodeName=${nodeName}`
+        );
+        expect(options.credentials).toBe('include');
         expect(options.method).toBe('GET');
         expect(new Headers(options.headers).get('content-type')).toEqual('application/json');
+        expect(new Headers(options.headers).get('X-HEADLAMP_BACKEND-TOKEN')).toEqual(
+          'desktop-token'
+        );
       });
 
       it('Successfully handles drainNodeStatus with error', async () => {
@@ -1206,6 +1529,183 @@ describe('apiProxy', () => {
             return Promise.reject(new Error('Not Found'));
           }
         });
+    });
+
+    const baseUrl = getAppUrl();
+    const name = 'oidc-cluster';
+    const identityPath = `/clusters/${name}/apis/authentication.k8s.io/v1/selfsubjectreviews`;
+    const rulesPath = `/clusters/${name}/apis/authorization.k8s.io/v1/selfsubjectrulesreviews`;
+    const identityRequest = { apiVersion: 'authentication.k8s.io/v1', kind: 'SelfSubjectReview' };
+    const identity = (username: unknown) => ({ status: { userInfo: { username } } });
+    const rules = { status: { resourceRules: [], nonResourceRules: [], incomplete: false } };
+    const kubeconfig = encodeBase64(
+      JSON.stringify({
+        apiVersion: 'v1',
+        kind: 'Config',
+        preferences: {},
+        clusters: [{ name: 'api', cluster: { server: 'https://api.example' } }],
+        contexts: [{ name, context: { cluster: 'api', user: 'transport-user' } }],
+        'current-context': name,
+        users: [{ name: 'transport-user', user: { 'auth-provider': { name: 'oidc' } } }],
+      })
+    );
+
+    describe('auth request and user-import boundaries', () => {
+      let logout: nock.Scope;
+      let fallback: nock.Scope;
+      beforeEach(() => {
+        // Earlier base tests assign fetch directly; this boundary needs the real network adapter.
+        vi.stubGlobal('fetch', realFetch);
+        vi.stubGlobal('indexedDB', new IDBFactory());
+        store.dispatch(setConfig({ clusters: { [name]: { name, auth_type: 'oidc' } } }));
+        store.dispatch(setStatelessConfig({ statelessClusters: {} }));
+        vi.spyOn(cluster, 'getCluster').mockReturnValue(name);
+        // Exercise the request branch which could auto-logout on 401 if the probe enabled it.
+        vi.spyOn(headers, 'getHeadlampAPIHeaders').mockReturnValue({
+          authorization: 'Bearer fixture',
+        });
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        queryClient.clear();
+        localStorage.clear();
+        logout = nock(baseUrl)
+          .post(/\/encoded-clusters\/.*\/clear-token/)
+          .reply(200, {});
+        fallback = nock(baseUrl)
+          .post(rulesPath, { spec: { namespace: 'default' } })
+          .reply(201, rules);
+      });
+      afterEach(() => {
+        expect(logout.isDone()).toBe(false);
+        queryClient.clear();
+        nock.cleanAll();
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+      });
+
+      it.each([
+        [201, 'mapped-subject', null],
+        [201, 'system:anonymous-reader', null],
+        [201, 'system:anonymous', 401],
+        [201, '', 502],
+        [201, '   ', 502],
+        [201, null, 502],
+        [201, 42, 502],
+        [201, undefined, 502],
+        [401, null, 401],
+        [403, null, 403],
+        [500, null, 500],
+        [502, null, 502],
+        [408, null, 408],
+      ] as const)(
+        'SSReview HTTP %s identity %s yields %s without SSRR',
+        async (status, username, error) => {
+          const timer = vi.spyOn(globalThis, 'setTimeout');
+          nock(baseUrl)
+            .post(identityPath, identityRequest)
+            .reply(status, username === undefined ? {} : identity(username));
+          const result = testAuth();
+          if (error) await expect(result).rejects.toMatchObject({ status: error });
+          else await expect(result).resolves.toEqual(identity(username));
+          expect(timer).toHaveBeenCalledWith(expect.any(Function), 5000);
+          expect(fallback.isDone()).toBe(false);
+        }
+      );
+
+      it.each(['network', 'timeout'])('propagates %s without fallback', async mode => {
+        const fetch = vi
+          .spyOn(globalThis, 'fetch')
+          .mockRejectedValueOnce(
+            mode === 'timeout'
+              ? Object.assign(new Error('aborted'), { name: 'AbortError' })
+              : new TypeError('offline')
+          );
+        await expect(testAuth(name)).rejects.toMatchObject({
+          status: mode === 'timeout' ? 408 : 502,
+        });
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(fetch.mock.calls[0][0]).toContain(identityPath);
+        expect(fallback.isDone()).toBe(false);
+      });
+
+      it.each([201, 401])('404 preserves same-cluster/namespace SSRR result %s', async status => {
+        const timer = vi.spyOn(globalThis, 'setTimeout');
+        nock(baseUrl).post(identityPath, identityRequest).reply(404, {});
+        const sameCluster = nock(baseUrl)
+          .post(rulesPath, { spec: { namespace: 'team' } })
+          .reply(status, rules);
+        vi.mocked(cluster.getCluster).mockReturnValue('unrelated-cluster');
+        const result = testAuth(name, 'team');
+        if (status === 201) await expect(result).resolves.toEqual(rules);
+        else await expect(result).rejects.toMatchObject({ status });
+        expect(sameCluster.isDone()).toBe(true);
+        expect(timer.mock.calls.filter(([, delay]) => delay === 5000)).toHaveLength(2);
+        expect(fallback.isDone()).toBe(false);
+      });
+
+      it.each([null, 'unknown'])(
+        'absent selected entry %s fails without probing',
+        async selected => {
+          vi.mocked(cluster.getCluster).mockReturnValue(selected);
+          const fetch = vi.spyOn(globalThis, 'fetch');
+          await expect(testAuth()).rejects.toMatchObject({ status: 503 });
+          expect(fetch).not.toHaveBeenCalled();
+        }
+      );
+
+      it('known empty stateless auth wins over server OIDC, unlike absent config', async () => {
+        store.dispatch(
+          setStatelessConfig({ statelessClusters: { [name]: { name, auth_type: '' } } })
+        );
+        await expect(testAuth(name)).resolves.toEqual(rules);
+        expect(fallback.isDone()).toBe(true);
+      });
+
+      it('stateless OIDC probes use imported credential headers', async () => {
+        store.dispatch(setConfig({ clusters: null }));
+        store.dispatch(
+          setStatelessConfig({ statelessClusters: { [name]: { name, auth_type: 'oidc' } } })
+        );
+        await stateless.storeStatelessClusterKubeconfig(kubeconfig);
+        localStorage.setItem('headlamp-userId', 'fixture-user');
+        nock(baseUrl)
+          .matchHeader('KUBECONFIG', kubeconfig)
+          .matchHeader('X-HEADLAMP-USER-ID', 'fixture-user')
+          .post(identityPath, identityRequest)
+          .reply(201, identity('transport-user'));
+        await expect(testAuth(name)).resolves.toEqual(identity('transport-user'));
+        expect(fallback.isDone()).toBe(false);
+      });
+
+      it.each([false, true])(
+        'user import resets auth only after storage succeeds (failed=%s)',
+        async failed => {
+          queryClient.setQueryData(['auth', name], 'old-success');
+          queryClient.setQueryData(['pods', name], 'keep-resources');
+          const realStore = stateless.storeStatelessClusterKubeconfig;
+          let finish!: () => void;
+          vi.spyOn(stateless, 'storeStatelessClusterKubeconfig').mockImplementation(async value => {
+            await new Promise<void>(resolve => {
+              finish = resolve;
+            });
+            if (failed) throw new Error('storage failed');
+            await realStore(value);
+            return undefined;
+          });
+          const parsed = nock(baseUrl)
+            .post('/parseKubeConfig', { kubeconfigs: [kubeconfig] })
+            .reply(200, { clusters: [] });
+          const importing = setCluster({ kubeconfig });
+          const outcome = importing.catch(error => error);
+          await vi.waitFor(() => expect(finish).toBeDefined());
+          expect(queryClient.getQueryData(['auth', name])).toBe('old-success');
+          finish();
+          if (failed) expect(await outcome).toBeInstanceOf(Error);
+          else await importing;
+          expect(parsed.isDone()).toBe(!failed);
+          expect(queryClient.getQueryData(['auth', name])).toBe(failed ? 'old-success' : undefined);
+          expect(queryClient.getQueryData(['pods', name])).toBe('keep-resources');
+        }
+      );
     });
 
     afterEach(() => {

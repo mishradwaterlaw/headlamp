@@ -18,7 +18,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { loadSettings, saveSettings } from './settings';
+import {
+  areDevelopmentPluginsEnabled,
+  getAdminSettingsPath,
+  loadSettings,
+  saveSettings,
+  setDevelopmentPluginsEnabled,
+} from './settings';
 
 function tmpPath(): string {
   return path.join(os.tmpdir(), `settings-test-${Date.now()}-${Math.random()}.json`);
@@ -34,6 +40,35 @@ describe('settings load/save', () => {
     } catch {
       // ignore
     }
+  });
+
+  describe('admin settings path', () => {
+    it('uses standard machine-wide locations on macOS and Windows', () => {
+      expect(getAdminSettingsPath('darwin', {})).toBe(
+        '/Library/Application Support/Headlamp/settings.json'
+      );
+      expect(getAdminSettingsPath('win32', { ProgramData: 'D:\\ProgramData' })).toBe(
+        'D:\\ProgramData\\Headlamp\\settings.json'
+      );
+    });
+
+    it('uses the product name for machine-wide admin settings locations', () => {
+      expect(getAdminSettingsPath('darwin', {}, 'Example Desktop')).toBe(
+        '/Library/Application Support/Example Desktop/settings.json'
+      );
+      expect(getAdminSettingsPath('win32', {}, 'Example Desktop')).toBe(
+        'C:\\ProgramData\\Example Desktop\\settings.json'
+      );
+      expect(getAdminSettingsPath('linux', {}, 'Example Desktop')).toBe(
+        '/etc/example-desktop/settings.json'
+      );
+    });
+
+    it('allows managed launchers to select a settings file', () => {
+      expect(
+        getAdminSettingsPath('win32', { HEADLAMP_ADMIN_SETTINGS: 'D:\\Managed\\headlamp.json' })
+      ).toBe('D:\\Managed\\headlamp.json');
+    });
   });
 
   afterEach(() => {
@@ -73,5 +108,35 @@ describe('settings load/save', () => {
     const dirPath = os.tmpdir();
     const res = loadSettings(dirPath);
     expect(res).toEqual({});
+  });
+
+  it('keeps development plugins disabled unless the setting is exactly true', () => {
+    expect(areDevelopmentPluginsEnabled(filePath)).toBe(false);
+    saveSettings(filePath, { developmentPlugins: 'true' });
+    expect(areDevelopmentPluginsEnabled(filePath)).toBe(false);
+    saveSettings(filePath, { developmentPlugins: true });
+    expect(areDevelopmentPluginsEnabled(filePath)).toBe(true);
+  });
+
+  it('keeps development plugins disabled for non-object settings', () => {
+    fs.writeFileSync(filePath, 'null', 'utf-8');
+
+    expect(areDevelopmentPluginsEnabled(filePath)).toBe(false);
+  });
+
+  it('persists development plugin opt-in without replacing other settings', () => {
+    saveSettings(filePath, { existing: 'value' });
+
+    setDevelopmentPluginsEnabled(true, filePath);
+
+    expect(loadSettings(filePath)).toEqual({ existing: 'value', developmentPlugins: true });
+  });
+
+  it('replaces non-object settings when persisting development plugin opt-in', () => {
+    fs.writeFileSync(filePath, 'null', 'utf-8');
+
+    setDevelopmentPluginsEnabled(true, filePath);
+
+    expect(loadSettings(filePath)).toEqual({ developmentPlugins: true });
   });
 });

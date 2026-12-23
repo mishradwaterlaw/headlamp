@@ -42,6 +42,16 @@ export type PluginSettingsComponentType =
   | ReactElement
   | null;
 
+/** Headlamp-specific fields stored in a plugin package.json. */
+export interface PluginPackageHeadlampConfig {
+  /** Whether a shipped plugin is enabled when first discovered. */
+  enabledByDefault?: boolean;
+  /** Array of supported locales for i18n. */
+  i18n?: string[];
+  /** Experimental / Preview: JSON Schema used to generate and validate the plugin settings form. */
+  settingsSchema?: boolean | Record<string, any>;
+}
+
 /**
  * PluginInfo is the shape of the metadata information for individual plugin objects.
  */
@@ -83,15 +93,21 @@ export type PluginInfo = {
   isEnabled?: boolean;
 
   /**
-   * type indicates the source of the plugin: "development", "user", or "shipped"
+   * type controls plugin priority and migration behavior.
    */
   type?: 'development' | 'user' | 'shipped';
+
+  /** Inventory root containing the plugin, independently of migration behavior. */
+  source?: 'development' | 'user' | 'shipped';
 
   /**
    * isLoaded indicates if this plugin version is actually loaded and executed.
    * When multiple versions of the same plugin exist, only the highest priority enabled version is loaded.
    */
   isLoaded?: boolean;
+
+  /** Whether Plugin Development Mode currently blocks this plugin from loading. */
+  isDevelopmentModeBlocked?: boolean;
 
   /**
    * overriddenBy indicates which higher-priority version is loaded instead of this one.
@@ -103,6 +119,9 @@ export type PluginInfo = {
    * isCompatible is true when the plugin is compatible with this version of Headlamp.
    */
   isCompatible?: boolean;
+
+  /** Headlamp-specific plugin package configuration. */
+  headlamp?: PluginPackageHeadlampConfig;
 
   version?: string; // unused by PluginSettings
   author?: string; // unused by PluginSettings
@@ -128,6 +147,10 @@ export type PluginInfo = {
 export interface PluginsState {
   /** Have plugins finished executing? */
   loaded: boolean;
+  /** Discovery or initialization failed; partially executed modules require a reload. */
+  loadError?: string | null;
+  /** Package whose initialization failed, when the identity is known. */
+  failedPlugin?: string;
   /** Information stored by settings about plugins. */
   pluginSettings: PluginInfo[];
 }
@@ -160,6 +183,8 @@ function loadPluginSettings(): PluginInfo[] {
 const initialState: PluginsState = {
   /** Once the plugins have been fetched and executed. */
   loaded: false,
+  loadError: null,
+  failedPlugin: undefined,
   /** If plugin settings are saved use those. */
   pluginSettings: loadPluginSettings(),
 };
@@ -170,6 +195,18 @@ export const pluginsSlice = createSlice({
   reducers: {
     pluginsLoaded(state) {
       state.loaded = true;
+    },
+    pluginsLoadFailed(
+      state,
+      action: PayloadAction<string | { message: string; pluginName?: string }>
+    ) {
+      if (typeof action.payload === 'string') {
+        state.loadError = action.payload;
+        state.failedPlugin = undefined;
+      } else {
+        state.loadError = action.payload.message;
+        state.failedPlugin = action.payload.pluginName;
+      }
     },
     /**
      * Save the plugin settings. To both the store, and localStorage.
@@ -208,7 +245,12 @@ export const pluginsSlice = createSlice({
   },
 });
 
-export const { pluginsLoaded, setPluginSettings, setPluginSettingsComponent, reloadPage } =
-  pluginsSlice.actions;
+export const {
+  pluginsLoaded,
+  pluginsLoadFailed,
+  setPluginSettings,
+  setPluginSettingsComponent,
+  reloadPage,
+} = pluginsSlice.actions;
 
 export default pluginsSlice.reducer;

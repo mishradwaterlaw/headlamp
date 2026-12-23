@@ -15,11 +15,15 @@
  */
 
 import '@xterm/xterm/css/xterm.css';
+import { Icon } from '@iconify/react';
 import Box from '@mui/material/Box';
 import { DialogProps } from '@mui/material/Dialog';
 import DialogContent from '@mui/material/DialogContent';
 import FormControl from '@mui/material/FormControl';
 import InputLabel from '@mui/material/InputLabel';
+import ListItemIcon from '@mui/material/ListItemIcon';
+import ListItemText from '@mui/material/ListItemText';
+import Menu from '@mui/material/Menu';
 import MenuItem from '@mui/material/MenuItem';
 import Select from '@mui/material/Select';
 import { useTheme } from '@mui/material/styles';
@@ -29,13 +33,19 @@ import { Terminal as XTerminal } from '@xterm/xterm';
 import _ from 'lodash';
 import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { isElectron } from '../../helpers/isElectron';
 import { getDefaultContainer, resolveContainerName } from '../../helpers/podContainer';
 import Pod from '../../lib/k8s/pod';
 import { Dialog } from './Dialog';
 import { getXtermTheme } from './xtermTheme';
 
-const decoder = new TextDecoder('utf-8');
 const encoder = new TextEncoder();
+
+/**
+ * How often an open terminal socket sends a keepalive frame. Matches the
+ * multiplexer's heartbeat interval in the backend.
+ */
+const KEEPALIVE_INTERVAL = 30 * 1000;
 
 enum Channel {
   StdIn = 0,
@@ -71,14 +81,23 @@ export default function Terminal(props: TerminalProps) {
   const execOrAttachRef = React.useRef<execReturn | null>(null);
   const fitAddonRef = React.useRef<FitAddon | null>(null);
   const xtermRef = React.useRef<XTerminalConnected | null>(null);
+  // One streaming decoder per channel of the current connection.
+  const decodersRef = React.useRef<Partial<Record<Channel, TextDecoder>>>({});
   const [shells, setShells] = React.useState({
     available: getAvailableShells(),
     currentIdx: 0,
   });
+  const [contextMenu, setContextMenu] = React.useState<{
+    mouseX: number;
+    mouseY: number;
+    hasSelection: boolean;
+    canPaste: boolean;
+  } | null>(null);
   const { t } = useTranslation(['translation', 'glossary']);
   const muiTheme = useTheme();
   const xtermTheme = React.useMemo(() => getXtermTheme(muiTheme), [muiTheme]);
   const isMobile = useMediaQuery(muiTheme.breakpoints.down('sm'));
+  const isDesktopApp = isElectron();
 
   // @todo: Give the real exec type when we have it.
   function setupTerminal(containerRef: HTMLElement, xterm: XTerminal, fitAddon: FitAddon) {
@@ -109,7 +128,7 @@ export default function Terminal(props: TerminalProps) {
     });
 
     xterm.onResize(size => {
-      send(4, `{"Width":${size.cols},"Height":${size.rows}}`);
+      sendResize(size.cols, size.rows);
     });
 
     // Allow copy/paste in terminal
@@ -167,6 +186,10 @@ export default function Terminal(props: TerminalProps) {
     socket.send(buffer);
   }
 
+  function sendResize(cols: number, rows: number) {
+    send(Channel.Resize, `{"Width":${cols},"Height":${rows}}`);
+  }
+
   function onData(xtermc: XTerminalConnected, bytes: ArrayBuffer) {
     if (!execOrAttachRef.current) return;
     const xterm = xtermc.xterm;
@@ -179,15 +202,17 @@ export default function Terminal(props: TerminalProps) {
     // The first byte is discarded because it just identifies whether
     // this data is from stderr, stdout, or stdin.
     const data = bytes.slice(1);
-    let text = decoder.decode(data);
+    // Decode as a stream: a multibyte character can be split across two messages.
+    const decoder = (decodersRef.current[channel] ??= new TextDecoder('utf-8'));
+    let text = decoder.decode(data, { stream: true });
 
     // to check if we are connecting to the socket for the first time
     let firstConnect = false;
-    // Send resize command to server once connection is establised.
+    // Send resize command to server once connection is established.
     if (!xtermc.connected) {
       xterm.clear();
       (async function () {
-        send(4, `{"Width":${xterm.cols},"Height":${xterm.rows}}`);
+        sendResize(xterm.cols, xterm.rows);
       })();
       // On server error, don't set it as connected
       if (channel !== Channel.ServerError) {
@@ -198,6 +223,7 @@ export default function Terminal(props: TerminalProps) {
     }
 
     if (isSuccessfulExitError(channel, text)) {
+      flushOutput(xtermc);
       if (!!onClose) {
         onClose();
       }
@@ -214,9 +240,10 @@ export default function Terminal(props: TerminalProps) {
       return;
     }
     if (isAttach) {
-      // in case of attach if we didn't recieve any data from the process we should notify the user that if any data comes
+      // in case of attach if we didn't receive any data from the process we should notify the user that if any data comes
       // we will be showing it in the terminal
-      if (firstConnect && !text) {
+      // (an empty text can also be the first half of a character, which is output)
+      if (firstConnect && data.byteLength === 0) {
         text =
           t(
             "Any new output for this container's process should be shown below. In case it doesn't show up, press enter…"
@@ -244,7 +271,19 @@ export default function Terminal(props: TerminalProps) {
     return shells.available[shells.currentIdx];
   }
 
+  /** Writes what the stream decoders still hold: a character cut off at the very end of the output. */
+  function flushOutput(xtermc: XTerminalConnected) {
+    for (const channel of [Channel.StdOut, Channel.StdErr, Channel.ServerError]) {
+      const rest = decodersRef.current[channel]?.decode();
+      if (rest) {
+        xtermc.xterm.write(rest);
+      }
+    }
+    decodersRef.current = {};
+  }
+
   function shellConnectFailed(xtermc: XTerminalConnected) {
+    flushOutput(xtermc);
     const xterm = xtermc.xterm;
     const command = getCurrentShellCommand();
     if (isLastShell()) {
@@ -295,6 +334,7 @@ export default function Terminal(props: TerminalProps) {
       }
 
       const isWindows = ['Windows', 'Win16', 'Win32', 'WinCE'].indexOf(navigator?.platform) >= 0;
+      decodersRef.current = {};
       xtermRef.current = {
         xterm: new XTerminal({
           cursorBlink: true,
@@ -312,27 +352,36 @@ export default function Terminal(props: TerminalProps) {
       fitAddonRef.current = new FitAddon();
       xtermRef.current.xterm.loadAddon(fitAddonRef.current);
 
+      // cancel() can't stop a connection that is still being set up, so once this connection is
+      // replaced or closed, ignore whatever it still sends.
+      let isReplaced = false;
+      const onOutput = (items: ArrayBuffer) => {
+        if (!isReplaced) {
+          onData(xtermRef.current!, items);
+        }
+      };
+      const onFail = () => {
+        if (!isReplaced) {
+          shellConnectFailed(xtermRef.current!);
+        }
+      };
+
       (async function () {
         if (isAttach) {
           xtermRef?.current?.xterm.writeln(
             t('Trying to attach to the container {{ container }}…', { container }) + '\n'
           );
 
-          execOrAttachRef.current = await item.attach(
-            container,
-            items => onData(xtermRef.current!, items),
-            { failCb: () => shellConnectFailed(xtermRef.current!) }
-          );
+          execOrAttachRef.current = await item.attach(container, onOutput, { failCb: onFail });
         } else {
           const command = getCurrentShellCommand();
 
           xtermRef?.current?.xterm.writeln(t('Trying to run "{{command}}"…', { command }) + '\n');
 
-          execOrAttachRef.current = await item.exec(
-            container,
-            items => onData(xtermRef.current!, items),
-            { command: [command], failCb: () => shellConnectFailed(xtermRef.current!) }
-          );
+          execOrAttachRef.current = await item.exec(container, onOutput, {
+            command: [command],
+            failCb: onFail,
+          });
         }
         setupTerminal(terminalContainerRef, xtermRef.current!.xterm, fitAddonRef.current!);
       })();
@@ -343,7 +392,20 @@ export default function Terminal(props: TerminalProps) {
 
       window.addEventListener('resize', handler);
 
+      // Proxies and load balancers in front of Headlamp may close a WebSocket
+      // that stays quiet for too long, which kills an idle shell. Browsers
+      // can't send ping frames, so periodically re-send the current terminal
+      // size instead. The API server treats an unchanged size as a no-op.
+      const keepAlive = setInterval(() => {
+        const xterm = xtermRef.current?.xterm;
+        if (xterm) {
+          sendResize(xterm.cols, xterm.rows);
+        }
+      }, KEEPALIVE_INTERVAL);
+
       return function cleanup() {
+        clearInterval(keepAlive);
+        isReplaced = true;
         xtermRef.current?.xterm.dispose();
         execOrAttachRef.current?.cancel();
         execOrAttachRef.current = null;
@@ -388,6 +450,53 @@ export default function Terminal(props: TerminalProps) {
   function handleContainerChange(event: any) {
     setContainer(event.target.value);
   }
+
+  function canPasteIntoTerminal() {
+    const socket = execOrAttachRef.current?.getSocket();
+
+    return !!socket && socket.readyState === 1;
+  }
+
+  const handleContextMenu = (event: React.MouseEvent) => {
+    event.preventDefault();
+    const hasSelection = !!xtermRef.current?.xterm.getSelection();
+    setContextMenu({
+      mouseX: event.clientX + 2,
+      mouseY: event.clientY - 6,
+      hasSelection,
+      canPaste: canPasteIntoTerminal(),
+    });
+  };
+
+  const handleContextMenuClose = () => {
+    setContextMenu(null);
+  };
+
+  const handleCopy = async () => {
+    if (xtermRef.current) {
+      const selection = xtermRef.current.xterm.getSelection();
+      if (selection) {
+        try {
+          await navigator.clipboard.writeText(selection);
+        } catch (err) {
+          console.error('Failed to copy text: ', err);
+        }
+      }
+    }
+    handleContextMenuClose();
+  };
+
+  const handlePaste = async () => {
+    if (xtermRef.current && canPasteIntoTerminal()) {
+      try {
+        const text = await navigator.clipboard.readText();
+        xtermRef.current.xterm.paste(text);
+      } catch (err) {
+        console.error('Failed to paste text: ', err);
+      }
+    }
+    handleContextMenuClose();
+  };
 
   function isSuccessfulExitError(channel: number, text: string): boolean {
     // Linux container Error
@@ -473,7 +582,7 @@ export default function Terminal(props: TerminalProps) {
                 {t('glossary|Containers')}
               </MenuItem>
             )}
-            {item?.spec?.containers.map(({ name }) => (
+            {item?.spec?.containers?.map(({ name }) => (
               <MenuItem value={name} key={name}>
                 {name}
               </MenuItem>
@@ -513,9 +622,39 @@ export default function Terminal(props: TerminalProps) {
       >
         <div
           id="xterm-container"
-          ref={x => setTerminalContainerRef(x)}
-          style={{ flex: 1, display: 'flex', flexDirection: 'column-reverse' }}
+          ref={setTerminalContainerRef}
+          onContextMenu={isDesktopApp ? handleContextMenu : undefined}
+          style={{
+            flex: 1,
+            display: 'flex',
+            flexDirection: 'column-reverse',
+          }}
         />
+        {isDesktopApp && (
+          <Menu
+            open={contextMenu !== null}
+            onClose={handleContextMenuClose}
+            anchorReference="anchorPosition"
+            anchorPosition={
+              contextMenu !== null
+                ? { top: contextMenu.mouseY, left: contextMenu.mouseX }
+                : undefined
+            }
+          >
+            <MenuItem onClick={handleCopy} disabled={!contextMenu?.hasSelection}>
+              <ListItemIcon>
+                <Icon icon="mdi:content-copy" />
+              </ListItemIcon>
+              <ListItemText>{t('translation|Copy')}</ListItemText>
+            </MenuItem>
+            <MenuItem onClick={handlePaste} disabled={!contextMenu?.canPaste}>
+              <ListItemIcon>
+                <Icon icon="mdi:content-paste" />
+              </ListItemIcon>
+              <ListItemText>{t('translation|Paste')}</ListItemText>
+            </MenuItem>
+          </Menu>
+        )}
       </Box>
     </DialogContent>
   );

@@ -27,6 +27,7 @@ interface ProgressResp {
   type: string;
   message: string;
   identifier?: string;
+  action?: string;
   data?: Record<string, any>;
 }
 
@@ -36,15 +37,20 @@ interface ProgressResp {
 export class PluginManager {
   /**
    * Adds a listener with limitations to the 'plugin-manager' event.
-   * The listener will be removed after receiving a response with the matching identifier or after reaching the message limit.
+   * The listener will be removed after receiving a response with the matching identifier (and action,
+   * when included in the reply) or after reaching the message limit.
    * If no response is received within a reasonable time, the promise will be rejected with a timeout error.
    *
    * @param {string} identifier - The unique identifier for the plugin.
+   * @param {'GET' | 'LIST'} expectedAction - The IPC reply action expected for this request.
    * @returns {Promise<ProgressResp>} - A promise that resolves with the response if a matching one is received, or rejects with an error if the message limit or timeout is exceeded.
    * @private
    *
    */
-  private static async addListenerWithLimitations(identifier: string): Promise<ProgressResp> {
+  private static addListenerWithLimitations(
+    identifier: string,
+    expectedAction: 'GET' | 'LIST'
+  ): Promise<ProgressResp> {
     const waitCount = 10;
     let count = 0;
 
@@ -55,27 +61,32 @@ export class PluginManager {
           parsedResponse = JSON.parse(response);
         } catch (error) {
           clearTimeout(timeoutId);
-          window.desktopApi.removeListener('plugin-manager', handleResponse);
+          unsubscribe?.();
           reject(error);
           return;
         }
 
-        if (parsedResponse.identifier === identifier) {
+        if (
+          parsedResponse &&
+          typeof parsedResponse === 'object' &&
+          parsedResponse.identifier === identifier &&
+          (parsedResponse.action === undefined || parsedResponse.action === expectedAction)
+        ) {
           clearTimeout(timeoutId);
-          window.desktopApi.removeListener('plugin-manager', handleResponse);
+          unsubscribe?.();
           resolve(parsedResponse);
         } else if (++count >= waitCount) {
           clearTimeout(timeoutId);
-          window.desktopApi.removeListener('plugin-manager', handleResponse);
+          unsubscribe?.();
           reject(new Error('Message limit exceeded without a matching response'));
         }
       };
 
-      window.desktopApi.receive('plugin-manager', handleResponse);
+      const unsubscribe = window.desktopApi.receive('plugin-manager', handleResponse);
 
       // Add a timeout to ensure the promise is rejected if no response is received within a reasonable time
       const timeoutId = setTimeout(() => {
-        window.desktopApi.removeListener('plugin-manager', handleResponse);
+        unsubscribe?.();
         reject(new Error('Timeout exceeded without a matching response'));
       }, 10000);
     });
@@ -179,6 +190,7 @@ export class PluginManager {
    */
   static async list(): Promise<Record<string, any> | undefined> {
     const identifier = 'list-plugins';
+    const response = this.addListenerWithLimitations(identifier, 'LIST');
     window.desktopApi.send(
       'plugin-manager',
       JSON.stringify({
@@ -186,7 +198,7 @@ export class PluginManager {
         identifier,
       })
     );
-    const data = await this.addListenerWithLimitations(identifier);
+    const data = await response;
     if (data.type === 'error') {
       throw new Error(data.message);
     }
@@ -209,6 +221,7 @@ export class PluginManager {
    * }
    */
   static async getStatus(identifier: string): Promise<ProgressResp> {
+    const response = this.addListenerWithLimitations(identifier, 'GET');
     window.desktopApi.send(
       'plugin-manager',
       JSON.stringify({
@@ -216,6 +229,6 @@ export class PluginManager {
         identifier,
       })
     );
-    return await this.addListenerWithLimitations(identifier);
+    return await response;
   }
 }

@@ -15,6 +15,7 @@
  */
 
 import react from '@vitejs/plugin-react';
+import { resolve } from 'node:path';
 import { defineConfig } from 'vite';
 import { nodePolyfills } from 'vite-plugin-node-polyfills';
 import { viteStaticCopy } from 'vite-plugin-static-copy';
@@ -24,6 +25,13 @@ import svgr from 'vite-plugin-svgr';
 const backendPort = process.env.HEADLAMP_PORT || '4466';
 const backendTarget = `http://localhost:${backendPort}`;
 const underTest = process.env.UNDER_TEST === 'true' || process.env.VITEST === 'true';
+const serverBase = process.env.PUBLIC_URL?.startsWith('/')
+  ? process.env.PUBLIC_URL.replace(/\/+$/, '')
+  : '';
+const encodedClusterPrefix = `${serverBase}/encoded-clusters/`.replace(
+  /[.*+?^${}()|[\]\\]/g,
+  '\\$&'
+);
 
 export default defineConfig({
   define: {
@@ -32,6 +40,14 @@ export default defineConfig({
   },
   envPrefix: 'REACT_APP_',
   base: process.env.PUBLIC_URL,
+  resolve: {
+    alias: [
+      {
+        find: /^history$/,
+        replacement: resolve(process.cwd(), 'src/lib/router/history.ts'),
+      },
+    ],
+  },
   server: {
     port: 3000,
     proxy: {
@@ -40,6 +56,10 @@ export default defineConfig({
         changeOrigin: true,
       },
       '/clusters': {
+        target: backendTarget,
+        changeOrigin: true,
+      },
+      [`^${encodedClusterPrefix}[^/]+/(?:oidc-logout(?:/redirect)?|clear-token)(?:\\?|$)`]: {
         target: backendTarget,
         changeOrigin: true,
       },

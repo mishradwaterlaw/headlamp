@@ -43,8 +43,12 @@ export const supportedLanguages: {
     label: 'Русский',
     dir: 'ltr',
   },
-  pt: {
-    label: 'Português',
+  'pt-PT': {
+    label: 'Português (Portugal)',
+    dir: 'ltr',
+  },
+  'pt-BR': {
+    label: 'Português (Brasil)',
     dir: 'ltr',
   },
   de: {
@@ -95,9 +99,62 @@ export const supportedLanguages: {
     label: 'עברית',
     dir: 'rtl',
   },
+  cs: {
+    label: 'Čeština',
+    dir: 'ltr',
+  },
+  hu: {
+    label: 'Magyar',
+    dir: 'ltr',
+  },
+  id: {
+    label: 'Bahasa Indonesia',
+    dir: 'ltr',
+  },
+  nl: {
+    label: 'Nederlands',
+    dir: 'ltr',
+  },
+  pl: {
+    label: 'Polski',
+    dir: 'ltr',
+  },
+  sv: {
+    label: 'Svenska',
+    dir: 'ltr',
+  },
+  tr: {
+    label: 'Türkçe',
+    dir: 'ltr',
+  },
 };
 
 export const isRTL = (lang: string) => supportedLanguages[lang]?.dir === 'rtl';
+
+const supportedCodes = Object.keys(supportedLanguages);
+
+/**
+ * Maps a detected language code to the supported code that serves it, such as "de-CH" to "de".
+ * i18next prefers an exact match anywhere in the list, so this keeps the browser's order.
+ */
+function toSupportedLanguage(code: string) {
+  let locale: Intl.Locale;
+  try {
+    locale = new Intl.Locale(code);
+  } catch {
+    return code;
+  }
+  const { language, region } = locale;
+  // Chinese ships by script, and maximize() infers it from the region, such as zh-HK to Hant.
+  if (language === 'zh') {
+    return locale.maximize().script === 'Hant' ? 'zh-TW' : 'zh';
+  }
+  const regional = region && `${language}-${region}`;
+  if (regional && supportedCodes.includes(regional)) {
+    return regional;
+  }
+  return supportedCodes.includes(language) ? language : code;
+}
 
 i18next
   // detect user language https://github.com/i18next/i18next-browser-languageDetector
@@ -127,18 +184,14 @@ i18next
     debug: import.meta.env.DEV && !import.meta.env.UNDER_TEST,
     ns: sharedConfig.namespaces,
     defaultNS: sharedConfig.defaultNamespace,
-    fallbackLng: 'en',
+    // Keeps the previously stored region-less "pt" preference on Portuguese.
+    fallbackLng: { pt: ['pt-PT', 'en'], default: ['en'] },
     contextSeparator: sharedConfig.contextSeparator,
-    supportedLngs: Object.keys(supportedLanguages),
+    supportedLngs: supportedCodes,
     // nonExplicitSupportedLngs: true,
+    detection: { convertDetectedLanguage: toSupportedLanguage },
     interpolation: {
       escapeValue: false, // not needed for react as it escapes by default
-      format: function (value, format, lng) {
-        // https://www.i18next.com/translation-function/formatting
-        if (format === 'number') return new Intl.NumberFormat(lng).format(value);
-        if (format === 'date') return new Intl.DateTimeFormat(lng).format(value);
-        return value;
-      },
     },
     returnEmptyString: false,
     // https://react.i18next.com/latest/i18next-instance
@@ -149,5 +202,9 @@ i18next
     nsSeparator: '|',
     keySeparator: false,
   });
+
+i18next.services.formatter?.add('date', (value, lng) =>
+  new Intl.DateTimeFormat(lng).format(value as Date | number)
+);
 
 export default i18next;

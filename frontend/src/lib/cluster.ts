@@ -14,10 +14,12 @@
  * limitations under the License.
  */
 
+import { Base64 } from 'js-base64';
 import { without } from 'lodash';
 import { matchPath } from 'react-router';
 import { getBaseUrl } from '../helpers/getBaseUrl';
 import { isElectron } from '../helpers/isElectron';
+import { getCommittedClusterPathname } from './router/clusterLocation';
 
 /**
  * @returns A path prefixed with cluster path, and the given path.
@@ -29,7 +31,17 @@ export function getClusterPrefixedPath(path?: string | null) {
   if (!path) {
     return baseClusterPath;
   }
+
   return baseClusterPath + (path[0] === '/' ? '' : '/') + path;
+}
+
+function decodeClusterPath(encodedCluster: string): string | undefined {
+  if (!Base64.isValid(encodedCluster)) {
+    return undefined;
+  }
+
+  const cluster = Base64.decode(encodedCluster);
+  return cluster && Base64.encodeURI(cluster) === encodedCluster ? cluster : undefined;
 }
 
 /**
@@ -44,20 +56,19 @@ export function getClusterPrefixedPath(path?: string | null) {
  * @returns The current cluster name, or null if not in a cluster context.
  */
 export function getCluster(urlPath?: string): string | null {
-  const clusterString = getClusterPathParam(urlPath);
-  if (!clusterString) return null;
-
-  if (clusterString.includes('+')) {
-    return clusterString.split('+')[0];
-  }
-  return clusterString;
+  return getSelectedClusters([], urlPath)[0] ?? null;
 }
 
-/** Returns cluster URL parameter from the current path or the given path */
+/**
+ * Returns the cluster parameter from the selected app location or an explicit
+ * path. During a pending browser POP the selected location is still the previous
+ * prepared cluster, even though the address bar already shows the destination.
+ */
 export function getClusterPathParam(maybeUrlPath?: string): string | undefined {
   const prefix = getBaseUrl();
   const urlPath =
     maybeUrlPath ??
+    getCommittedClusterPathname() ??
     (isElectron()
       ? window.location.hash.substring(1)
       : window.location.pathname.slice(prefix.length));
@@ -66,7 +77,21 @@ export function getClusterPathParam(maybeUrlPath?: string): string | undefined {
     path: getClusterPrefixedPath(),
   });
 
-  return clusterURLMatch?.params?.cluster;
+  if (clusterURLMatch?.params?.cluster) {
+    return clusterURLMatch.params.cluster;
+  }
+
+  const encodedClusterURLMatch = matchPath<{ encodedCluster?: string }>(urlPath, {
+    path: '/encoded-clusters/:encodedCluster/login',
+    exact: true,
+  });
+
+  return encodedClusterURLMatch?.params?.encodedCluster
+    ? (() => {
+        const cluster = decodeClusterPath(encodedClusterURLMatch.params.encodedCluster);
+        return cluster === undefined ? undefined : encodeURIComponent(cluster);
+      })()
+    : undefined;
 }
 
 /**
@@ -84,7 +109,9 @@ export const formatClusterPathParam = (selectedClusters: string[], currentCluste
     ? // Put current cluster as first
       [currentCluster, ...without(selectedClusters, currentCluster)]
     : selectedClusters
-  ).join('+');
+  )
+    .map(cluster => encodeURIComponent(cluster))
+    .join('+');
 
 /**
  * Gets clusters.
@@ -93,8 +120,7 @@ export const formatClusterPathParam = (selectedClusters: string[], currentCluste
  * @returns the cluster group from the URL.
  */
 export function getClusterGroup(returnWhenNoClusters: string[] = []): string[] {
-  const clusterFromURL = getCluster();
-  return clusterFromURL?.split('+') || returnWhenNoClusters;
+  return getSelectedClusters(returnWhenNoClusters);
 }
 
 /**
@@ -109,5 +135,13 @@ export function getSelectedClusters(
   urlPath?: string
 ): string[] {
   const clusterFromURL = getClusterPathParam(urlPath);
-  return clusterFromURL?.split('+') || returnWhenNoClusters;
+  return (
+    clusterFromURL?.split('+').map(cluster => {
+      try {
+        return decodeURIComponent(cluster);
+      } catch {
+        return cluster;
+      }
+    }) ?? returnWhenNoClusters
+  );
 }
